@@ -372,6 +372,39 @@ def plot_batches_and_counts(results: dict, path: Path) -> None:
                     r"points with $s-B<10^{-7}$ drawn at $10^{-7}$")
 
 
+ZOOM_DISTANCE_TO_BARRIER = 0.01
+ZOOM_TIME_TO_MATURITY = 1e-3
+
+
+def plot_batches_in_linear_scale(results: dict, path: Path) -> None:
+    """The first training batch of each law in linear axes: the whole domain, then a zoom on the corner."""
+    fig, axes = plt.subplots(2, 3, figsize=(15, 9.0))
+    tau_grid = np.linspace(0.0, 1.0, 2001)
+    layer_edge = B * (np.exp(2.0 * SIGMA * np.sqrt(2.0 * tau_grid)) - 1.0)
+    for column, law in enumerate(LAWS):
+        batch = results["first_batches"][law]
+        distance, tau = batch["distance_to_barrier"], batch["tau"]
+        colour = LAW_DISPLAY[law]["colour"]
+        title = LAW_DISPLAY[law]["label"].replace(r" $\{(s-B)+(T-t)\leq0.1\}$", "")
+        for row, (distance_max, tau_max) in enumerate(((S_INF - B, T), (ZOOM_DISTANCE_TO_BARRIER, ZOOM_TIME_TO_MATURITY))):
+            ax = axes[row, column]
+            inside = (distance <= distance_max) & (tau <= tau_max)
+            ax.scatter(distance[inside], tau[inside], s=2 if row == 0 else 8, color=colour)
+            ax.plot(layer_edge, tau_grid, color="black", lw=1.0, linestyle=":", label=r"Edge of the layer $\xi=2$")
+            ax.set_xlim(0.0, distance_max)
+            ax.set_ylim(0.0, tau_max)
+            ax.set_xlabel(r"$s-B$")
+            ax.set_ylabel(r"$\tau=T-t$")
+            ax.grid(alpha=0.3)
+            scope = "whole domain" if row == 0 else rf"zoom $s-B\leq{distance_max:g}$, $\tau\leq{tau_max:g}$"
+            ax.set_title(f"{title}\n{scope}: {int(inside.sum())} of {distance.size} points", fontsize=10)
+    legend = axes[0, 0].legend(loc="upper right", fontsize=8)
+    fig.subplots_adjust(hspace=0.45, wspace=0.3, bottom=0.16)
+    finalize_figure(fig, path, legends=[legend], axes=list(axes.ravel()),
+                    formula=FORMULA_LAWS + "\n" + r"Linear axes; first training batch of each law, seed 0 (sampler seed "
+                    r"599362081); dotted: $s-B=B(e^{2\sigma\sqrt{2\tau}}-1)$, edge of the layer $0\leq\xi\leq2$")
+
+
 def plot_objective_by_decade(results: dict, path: Path) -> None:
     centres = np.sqrt(DECADE_EDGES[:-1] * DECADE_EDGES[1:])
     fig, axes = plt.subplots(1, 2, figsize=(15, 5.0))
@@ -442,6 +475,7 @@ def write_figures(results: dict, out_dir: Path) -> None:
     figures.mkdir(exist_ok=True)
     plot_transition_layer(figures / "corner_layer_in_price_and_similarity_variable.png")
     plot_batches_and_counts(results, figures / "batches_and_points_per_decade.png")
+    plot_batches_in_linear_scale(results, figures / "batches_in_linear_scale.png")
     plot_objective_by_decade(results, figures / "objective_and_second_moment_by_decade.png")
     if results.get("comparison"):
         plot_errors_by_law(results, figures / "errors_against_time_to_maturity_by_law.png")
