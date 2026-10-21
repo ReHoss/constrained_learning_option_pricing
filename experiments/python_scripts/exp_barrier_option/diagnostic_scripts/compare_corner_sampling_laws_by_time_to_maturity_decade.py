@@ -150,6 +150,30 @@ def expected_points_per_decade(law: str) -> np.ndarray:
     return uniform_part + number_of_corner_points * np.array(corner_part)
 
 
+def layer_width(tau: np.ndarray) -> np.ndarray:
+    """Width in s - B of the corner layer {0 <= xi <= xi_max} at time to maturity tau (capped at s_inf - B)."""
+    return np.minimum(B * (np.exp(SIMILARITY_SAMPLING.similarity_variable_max * SIGMA * np.sqrt(2.0 * tau)) - 1.0), S_INF - B)
+
+
+def expected_points_in_layer_per_decade(law: str) -> np.ndarray:
+    """Expected number of points of one batch with 0 <= xi <= xi_max in each decade of tau."""
+    number_of_corner_points = int(round(CORNER_FRACTION * BATCH_SIZE))
+    number_of_uniform_points = BATCH_SIZE if law == "uniform" else BATCH_SIZE - number_of_corner_points
+    counts = []
+    for tau_lower, tau_upper in zip(DECADE_EDGES[:-1], DECADE_EDGES[1:]):
+        tau = np.exp(np.linspace(math.log(tau_lower), math.log(tau_upper), 20001))
+        count = number_of_uniform_points * np.trapezoid(layer_width(tau) / ((S_INF - B) * T), tau)
+        if law == "triangle":
+            delta = TRIANGLE_SIZE
+            inside = np.clip(np.minimum(layer_width(tau), delta - tau), 0.0, None)
+            count += number_of_corner_points * np.trapezoid((2.0 / delta**2) * inside, tau)
+        counts.append(count)
+    counts = np.array(counts)
+    if law == "similarity":  # every accepted corner point has xi <= xi_max
+        counts += expected_points_per_decade("similarity") - expected_points_per_decade("uniform") * 0.5
+    return counts
+
+
 # ---------------------------------------------------------------------------
 # States of E_theta'
 # ---------------------------------------------------------------------------
@@ -231,11 +255,14 @@ def gradient_noise(model) -> dict:
     for law in LAWS:
         generator = training_generator()
         gradients = {name: [] for name in groups}
-        losses, counts = [], np.zeros(len(DECADE_EDGES) - 1)
+        losses, counts, layer_counts = [], np.zeros(len(DECADE_EDGES) - 1), np.zeros(len(DECADE_EDGES) - 1)
         for _ in range(NUMBER_OF_BATCHES):
             s, t, weights = draw_batch(law, generator)
             tau = (T - t.detach().double().cpu()).numpy()
             counts += np.histogram(tau, bins=DECADE_EDGES)[0]
+            xi = np.log(s.detach().double().cpu().numpy() / B) / (SIGMA * np.sqrt(2.0 * tau))
+            in_layer = xi <= SIMILARITY_SAMPLING.similarity_variable_max
+            layer_counts += np.histogram(tau[in_layer], bins=DECADE_EDGES)[0]
             model.zero_grad()
             loss = compute_loss(model, s, t, R, SIGMA, weights)
             loss.backward()
@@ -244,7 +271,8 @@ def gradient_noise(model) -> dict:
                 gradients[name].append(torch.cat([p.grad.detach().reshape(-1).double().cpu() for p in parameters]))
         measured[law] = {"batch_loss_mean": float(np.mean(losses)), "batch_loss_standard_deviation": float(np.std(losses, ddof=1)),
                          "batch_loss_minimum": float(np.min(losses)), "batch_loss_maximum": float(np.max(losses)),
-                         "points_per_decade_measured": (counts / NUMBER_OF_BATCHES).tolist()}
+                         "points_per_decade_measured": (counts / NUMBER_OF_BATCHES).tolist(),
+                         "points_in_layer_per_decade_measured": (layer_counts / NUMBER_OF_BATCHES).tolist()}
         for name in groups:
             stacked = torch.stack(gradients[name])
             mean = stacked.mean(dim=0)
@@ -319,22 +347,25 @@ def plot_batches_and_counts(results: dict, path: Path) -> None:
         ax.set_ylabel(r"$\tau=T-t$")
         ax.set_title(LAW_DISPLAY[law]["label"].replace(r" $\{(s-B)+(T-t)\leq0.1\}$", "") + "\n(first training batch, seed 0)", fontsize=10)
         ax.grid(alpha=0.3, which="both")
-    ax = fig.add_subplot(grid[1, :])
     centres = np.sqrt(DECADE_EDGES[:-1] * DECADE_EDGES[1:])
-    for law in LAWS:
-        display = LAW_DISPLAY[law]
-        ax.loglog(centres, results["points_per_decade"][law]["expected"], color=display["colour"], lw=1.8, marker="o",
-                  label=display["label"] + ": expected (density)")
-        measured = np.array(results["points_per_decade"][law]["measured"])
-        ax.loglog(centres[measured > 0], measured[measured > 0], color=display["colour"], linestyle="none", marker="x", ms=9,
-                  label=display["label"] + f": counted on {NUMBER_OF_BATCHES} training batches")
-    ax.set_xticks(centres)
-    ax.set_xticklabels([f"[1e{k},1e{k + 1}]" for k in range(-6, 0)])
-    ax.set_xlabel(r"Decade of the time to maturity $\tau$")
-    ax.set_ylabel("Points per batch in the decade")
-    ax.set_title("Points per batch in each decade of $\\tau$")
-    ax.grid(alpha=0.3, which="both")
-    legend = ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1.0), fontsize=8)
+    bottom_axes = [fig.add_subplot(grid[1, 0:1]), fig.add_subplot(grid[1, 1:2])]
+    for ax, suffix, title in ((bottom_axes[0], "", "All points of the batch"),
+                              (bottom_axes[1], "_in_layer", r"Points in the corner layer $0\leq\xi\leq5$")):
+        for law in LAWS:
+            display = LAW_DISPLAY[law]
+            expected = np.array(results["points_per_decade"][law]["expected" + suffix])
+            ax.loglog(centres[expected > 0], expected[expected > 0], color=display["colour"], lw=1.8, marker="o",
+                      label=display["label"] + ": expected (density)")
+            measured = np.array(results["points_per_decade"][law]["measured" + suffix])
+            ax.loglog(centres[measured > 0], measured[measured > 0], color=display["colour"], linestyle="none", marker="x",
+                      ms=9, label=display["label"] + f": counted on {NUMBER_OF_BATCHES} training batches")
+        ax.set_xticks(centres)
+        ax.set_xticklabels([f"$10^{{{k}}}$" for k in range(-6, 0)])
+        ax.set_xlabel(r"Decade $[\tau_1,10\tau_1]$ of $\tau$, labelled by $\tau_1$")
+        ax.set_ylabel("Points per batch in the decade")
+        ax.set_title(title, fontsize=10)
+        ax.grid(alpha=0.3, which="both")
+    legend = bottom_axes[1].legend(loc="upper left", bbox_to_anchor=(1.05, 1.0), fontsize=8)
     fig.subplots_adjust(right=0.66, bottom=0.2, top=0.92)
     finalize_figure(fig, path, legends=[legend],
                     formula=FORMULA_LAWS + "\n" + r"Grey band (top): corner layer $0\leq\xi\leq2$, i.e. $0\leq s-B\leq B(e^{2\sigma\sqrt{2\tau}}-1)$;  "
@@ -477,7 +508,10 @@ def main() -> None:
         s, t, _ = draw_batch(law, training_generator())
         results["first_batches"][law] = {"distance_to_barrier": (s.detach().double().cpu() - B).numpy(),
                                         "tau": (T - t.detach().double().cpu()).numpy()}
-        results["points_per_decade"][law] = {"expected": expected_points_per_decade(law).tolist()}
+        results["points_per_decade"][law] = {"expected": expected_points_per_decade(law).tolist(),
+                                             "expected_in_layer": expected_points_in_layer_per_decade(law).tolist()}
+        logger.info(f"[{law}] expected points per batch with xi <= 5 in the decades [1e-6,1e-5] ... [0.1,1]: "
+                    + ", ".join(f"{value:.4g}" for value in results["points_per_decade"][law]["expected_in_layer"]))
         logger.info(f"[{law}] expected points per batch in the decades [1e-6,1e-5] ... [0.1,1]: "
                     + ", ".join(f"{value:.4g}" for value in results["points_per_decade"][law]["expected"]))
     validation_set = draw_validation_set(SIMILARITY_SAMPLING, DEFAULT_VALIDATION_SET_SIZE, derive_seed(0, "validation_set"))
@@ -505,7 +539,11 @@ def main() -> None:
                           f"{gradients['theta_backbone']['relative_noise']:.4f}")
         logger.info(f"[{specification}] done in {time.time() - state_start:.0f}s")
     for law in LAWS:  # the training batches are the same for every state
-        results["points_per_decade"][law]["measured"] = next(iter(results["states"].values()))["gradients"][law]["points_per_decade_measured"]
+        first_state_gradients = next(iter(results["states"].values()))["gradients"][law]
+        results["points_per_decade"][law]["measured"] = first_state_gradients["points_per_decade_measured"]
+        results["points_per_decade"][law]["measured_in_layer"] = first_state_gradients["points_in_layer_per_decade_measured"]
+        logger.info(f"[{law}] points per batch with xi <= 5 counted on {NUMBER_OF_BATCHES} training batches: "
+                    + ", ".join(f"{value:.4g}" for value in results["points_per_decade"][law]["measured_in_layer"]))
         logger.info(f"[{law}] points per batch counted on {NUMBER_OF_BATCHES} training batches: "
                     + ", ".join(f"{value:.4g}" for value in results["points_per_decade"][law]["measured"]))
     if args.comparison_results:
