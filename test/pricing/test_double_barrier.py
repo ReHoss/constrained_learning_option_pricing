@@ -1,0 +1,190 @@
+"""Tests of test case 2 (double knock-out put): traces of the mode-E estimator, the reference price,
+the autograd residual, the two-corner collocation mixture, and a smoke test of the experiment script.
+
+Contract of the preparation document: K = 1, B_d = 0.6, B_u = 0.9, r = 0.03, sigma = 0.3, T = 1;
+cutoff radii delta0 = 0.05, delta1 = (B_u - B_d)/2 = 0.15. All tests except the smoke test run in
+float64.
+"""
+import math
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+import yaml
+
+from learning_option_pricing.models.etcnn import ETCNN, InputNormalization
+from learning_option_pricing.models.resnet import ResNet
+from learning_option_pricing.pricing.barrier import reiner_rubinstein_down_and_out_put
+from learning_option_pricing.pricing.double_barrier import (
+    DoubleBarrierContract,
+    DoubleBarrierCornerEnrichedExtension,
+    TwoCornerTriangleSampling,
+    double_barrier_composite_distance,
+)
+from learning_option_pricing.pricing.double_barrier_reference import dko_put
+from learning_option_pricing.pricing.terminal import bsm_operator
+
+
+CONTRACT = DoubleBarrierContract(strike=1.0, lower_barrier=0.6, upper_barrier=0.9, rate=0.03, volatility=0.3,
+                                 maturity=1.0)
+DELTA0, DELTA1 = 0.05, 0.15
+SCRIPT = Path(__file__).resolve().parents[2] / "experiments/python_scripts/exp_barrier_option/double_knock_out_put.py"
+
+
+@pytest.fixture(autouse=True)
+def _float64():
+    previous = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float64)
+    yield
+    torch.set_default_dtype(previous)
+
+
+def _estimator(network_seed: int) -> ETCNN:
+    """Phi = E_d + E_u + h + d Psi with a randomly initialised ResNet Psi."""
+    torch.manual_seed(network_seed)
+    extension = DoubleBarrierCornerEnrichedExtension(CONTRACT, DELTA0, DELTA1)
+    return ETCNN(resnet=ResNet(), g1=lambda s, t: double_barrier_composite_distance(s, t, CONTRACT), g2=extension,
+                 normalizer=InputNormalization(CONTRACT.strike))
+
+
+def _phi(model: ETCNN, s: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    return model(torch.stack([s, t], dim=1)).squeeze(1)
+
+
+# ---------------------------------------------------------------------------------------------------
+# Traces of Phi for a random Psi
+# ---------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("network_seed", [0, 1, 2])
+def test_traces_of_phi_are_exact_for_a_random_network(network_seed):
+    """Phi(B_d, t) = Phi(B_u, t) = 0 for tau in [1e-8, 1], and Phi(s, T) = (K - s)^+ on the open lid, within 1e-12."""
+    model = _estimator(network_seed)
+    tau = torch.logspace(-8, 0, 400)
+    t = CONTRACT.maturity - tau
+    with torch.no_grad():
+        on_lower_face = _phi(model, torch.full_like(t, CONTRACT.lower_barrier), t)
+        on_upper_face = _phi(model, torch.full_like(t, CONTRACT.upper_barrier), t)
+        s = torch.linspace(CONTRACT.lower_barrier, CONTRACT.upper_barrier, 1001)[1:-1]
+        on_lid = _phi(model, s, torch.full_like(s, CONTRACT.maturity))
+    assert float(on_lower_face.abs().max()) <= 1e-12
+    assert float(on_upper_face.abs().max()) <= 1e-12
+    assert float((on_lid - torch.clamp(CONTRACT.strike - s, min=0.0)).abs().max()) <= 1e-12
+
+
+def test_network_term_is_present_away_from_the_boundary():
+    """Control of the trace test: two random networks give different Phi in the interior."""
+    s = torch.tensor([0.7, 0.75, 0.8])
+    t = torch.tensor([0.5, 0.9, 0.99])
+    with torch.no_grad():
+        difference = _phi(_estimator(0), s, t) - _phi(_estimator(1), s, t)
+    assert float(difference.abs().min()) > 1e-6
+
+
+# ---------------------------------------------------------------------------------------------------
+# Reference price
+# ---------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("tau", [1e-3, 0.1, 0.5, 1.0])
+def test_dko_put_with_a_far_upper_barrier_equals_the_down_and_out_put(tau):
+    """U = 50: dko_put against the Reiner-Rubinstein down-and-out put of the repository on [B_d, 2]."""
+    s = np.linspace(CONTRACT.lower_barrier, 2.0, 200)
+    double_barrier = dko_put(s, tau, K=CONTRACT.strike, B=CONTRACT.lower_barrier, U=50.0, r=CONTRACT.rate,
+                             sigma=CONTRACT.volatility, n_max=8)
+    single_barrier = reiner_rubinstein_down_and_out_put(
+        torch.from_numpy(s), CONTRACT.strike, CONTRACT.lower_barrier, CONTRACT.rate, CONTRACT.volatility,
+        torch.full((s.size,), tau)).numpy()
+    assert np.max(np.abs(double_barrier - single_barrier)) <= 1e-12
+
+
+def _dko(s, tau):
+    return dko_put(np.asarray(s, dtype=float), tau, K=CONTRACT.strike, B=CONTRACT.lower_barrier,
+                   U=CONTRACT.upper_barrier, r=CONTRACT.rate, sigma=CONTRACT.volatility, n_max=8)
+
+
+def test_dko_put_reproduces_the_values_of_the_preparation_document():
+    """Values printed (rounded) in cas_test_2_double_barriere.tex, section 3; tolerance half a unit of the last digit."""
+    at_time_zero = _dko([0.65, 0.70, 0.75, 0.80, 0.85], 1.0)
+    np.testing.assert_allclose(at_time_zero, [0.01242, 0.02011, 0.02160, 0.01749, 0.00957], rtol=0, atol=5e-6)
+    at_the_middle = [float(_dko(0.75, tau)) for tau in (0.01, 0.1, 0.5, 1.0)]
+    np.testing.assert_allclose(at_the_middle, [0.2497, 0.2340, 0.0846, 0.0216], rtol=0, atol=5e-5)
+
+
+# ---------------------------------------------------------------------------------------------------
+# Autograd residual against finite differences
+# ---------------------------------------------------------------------------------------------------
+
+def _finite_difference_residual(model: ETCNN, s: torch.Tensor, t: torch.Tensor, step_s: float, step_t: float):
+    """L^BS Phi by central differences in s (first and second derivative) and t."""
+    with torch.no_grad():
+        centre = _phi(model, s, t)
+        plus, minus = _phi(model, s + step_s, t), _phi(model, s - step_s, t)
+        later, earlier = _phi(model, s, t + step_t), _phi(model, s, t - step_t)
+    sigma, r = CONTRACT.volatility, CONTRACT.rate
+    return ((later - earlier) / (2 * step_t) + 0.5 * sigma**2 * s**2 * (plus - 2 * centre + minus) / step_s**2
+            + r * s * (plus - minus) / (2 * step_s) - r * centre)
+
+
+def test_autograd_residual_of_the_whole_estimator_agrees_with_finite_differences():
+    """Grid tau in {1e-3, 1e-2, 0.1, 0.5, 0.9}, s at distance >= 0.002 from the faces (corner layers included at
+    tau = 1e-3, where sigma B_d sqrt(2 tau) = 8.0e-3). The finite-difference error is O(h^2): halving the steps
+    must divide it by a factor between 3 and 5, and at the smaller steps it must be below 1e-4 of max |L Phi|."""
+    model = _estimator(0)
+    tau_values = torch.tensor([1e-3, 1e-2, 0.1, 0.5, 0.9])
+    s_values = torch.linspace(CONTRACT.lower_barrier + 0.002, CONTRACT.upper_barrier - 0.002, 151)
+    s_grid, tau_grid = torch.meshgrid(s_values, tau_values, indexing="ij")
+    s = s_grid.reshape(-1).clone().requires_grad_(True)
+    t = (CONTRACT.maturity - tau_grid.reshape(-1)).clone().requires_grad_(True)
+    autograd = bsm_operator(_phi(model, s, t), s, t, CONTRACT.rate, 0.0, CONTRACT.volatility).detach()
+    s, t = s.detach(), t.detach()
+    coarse = (_finite_difference_residual(model, s, t, 2e-5, 2e-7) - autograd).abs().max()
+    fine = (_finite_difference_residual(model, s, t, 1e-5, 1e-7) - autograd).abs().max()
+    scale = autograd.abs().max()
+    assert 3.0 <= float(coarse / fine) <= 5.0
+    assert float(fine / scale) <= 1e-4
+
+
+# ---------------------------------------------------------------------------------------------------
+# Collocation mixture
+# ---------------------------------------------------------------------------------------------------
+
+def test_two_corner_mixture_support_and_unbiased_weights():
+    """Support (tau >= tau_min, groups inside their triangles) and E[w] = 1 (weights u/m of a probability mixture)."""
+    sampler = TwoCornerTriangleSampling(0.6, 0.9, 1.0, 1e-6, 0.1, 0.25)
+    generator = torch.Generator().manual_seed(0)
+    s, t, weights, statistics = sampler.sample_mixture(200_000, generator, torch.float64)
+    tau = 1.0 - t
+    assert bool((tau >= 1e-6 - 1e-15).all()) and bool((s >= 0.6).all()) and bool((s <= 0.9).all())
+    uniform, per_corner = statistics["number_of_uniform_points"], statistics["number_of_points_per_corner"]
+    lower = slice(uniform, uniform + per_corner)
+    upper = slice(uniform + per_corner, None)
+    assert bool(((s[lower] - 0.6) + tau[lower] <= 0.1 + 1e-15).all())
+    assert bool(((0.9 - s[upper]) + tau[upper] <= 0.1 + 1e-15).all())
+    standard_error = float(weights.std()) / math.sqrt(weights.numel())
+    assert abs(float(weights.mean()) - 1.0) < 5.0 * standard_error
+
+
+# ---------------------------------------------------------------------------------------------------
+# Smoke test of the experiment script, modes E and P
+# ---------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("mode", ["E", "P"])
+def test_experiment_script_smoke(mode, tmp_path):
+    run_dir = tmp_path / f"run_{mode}"
+    command = [sys.executable, str(SCRIPT), "--mode", mode, "--debug", "--iters", "20", "--n-f", "256",
+               "--validation-every", "10", "--validation-set-size", "8192", "--penalty-boundary-points", "64",
+               "--checkpoint-every", "10", "--num-threads", "1", "--out-dir", str(run_dir)]
+    completed = subprocess.run(command, capture_output=True, text=True, timeout=600)
+    assert completed.returncode == 0, completed.stderr[-4000:]
+    with open(run_dir / "summary.yaml") as handle:
+        summary = yaml.safe_load(handle)
+    assert summary["mode"] == mode and len(summary["evaluation"]["per_level"]) == 13
+    for name in ("checkpoint.pt", "history.yaml", "evaluation.npz", "metadata.yaml", "models/model_best.pt",
+                 "figures/training_history.png", "figures/price_and_error_slices.png", "figures/errors_by_level.png"):
+        assert (run_dir / name).exists(), name
+    if mode == "E":
+        faces = [max(row["max_abs_value_on_lower_face"], row["max_abs_value_on_upper_face"])
+                 for row in summary["evaluation"]["per_level"]]
+        assert max(faces) == 0.0
