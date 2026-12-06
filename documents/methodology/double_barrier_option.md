@@ -95,11 +95,38 @@ inside.
 
 ## 5. Reference and evaluation
 
-$V$ is the image series `dko_put` of the preparation document, truncated at $|n|\le8$. The trained $\Phi$ is
-compared with $V$ on 401 uniform prices of $[B_d,B_u]$ (faces included) at the levels
-$\tau_k=10^{-6+k/2}$, $k=0,\dots,12$; $V$ is evaluated at the time to maturity seen by the model (the time
-rounded to the training dtype). Recorded per level: relative $L^2$ error, maximal absolute error in the
-$\ell^1$ corner windows $|s-B_i|+\tau\le w$ ($w=0.1$) and outside them, and $|\Phi|$ on the two faces.
+$V$ is the image series `dko_put` of the preparation document, truncated at $|n|\le8$. Levels:
+$\tau_k=10^{-6+k/2}$, $k=0,\dots,12$. The model is evaluated in the training dtype; $V$ in float64 at the
+prices and time to maturity seen by the model (rounded to the training dtype).
+
+**Price grid of level $k$.** 401 uniform points of $[B_d,B_u]$ (faces included), and at each barrier 50 points
+uniform in the similarity variable, $\xi_i\in(0,\xi_{\max}]$ with $\xi_{\max}=\min(5,\xi_i(m))$, $m=(B_d+B_u)/2$,
+$s=B_de^{\xi\sigma\sqrt{2\tau_k}}$ or $s=B_ue^{-\xi\sigma\sqrt{2\tau_k}}$. The clustered points resolve the corner
+layer, of width $\sigma B_d\sqrt{2\tau}=2.5\times10^{-4}$ at $\tau=10^{-6}$, smaller than the uniform
+spacing ($7.5\times10^{-4}$).
+
+**Regions.** Whole corridor; the $\ell^1$ corner windows $\{(s-B_d)+\tau\le w\}$ and $\{(B_u-s)+\tau\le w\}$,
+$w=0.1$ (non-empty for $\tau_k\le0.1$ only); the complement of both windows.
+
+**Norms**, with $e=\Phi-V$, $R_k$ the trace of a region on level $k$ and $K_R$ the levels where $R_k\neq\emptyset$:
+
+$$
+\|e\|_{L^2(R_k)}=\Big(\int_{R_k}e^2\,ds\Big)^{1/2},\qquad
+\|e\|_{R}=\Big(\frac{1}{|K_R|}\sum_{k\in K_R}\int_{R_k}e^2\,ds\Big)^{1/2},\qquad
+\frac{\big(\sum_k\int_{R_k}e^2\,ds\big)^{1/2}}{\big(\sum_k\int_{R_k}V^2\,ds\big)^{1/2}},\qquad
+\max_{R}|e|,
+$$
+
+the integrals in $s$ by the trapezoidal rule on the sorted grid points of $R_k$.
+
+**Greeks.** $\Delta=\partial_s$ and $\Gamma=\partial_{ss}$ of $\Phi$ (automatic differentiation, training dtype) and
+of $V$ (automatic differentiation of the torch backend of `dko_put`, float64), on the strips
+$[B_d,B_d+0.05]$ and $[B_u-0.05,B_u]$: per level, 101 uniform points and 50 points uniform in the
+similarity variable of the strip's barrier ($\xi_{\max}=\min(5,\xi(\text{far end of the strip}))$). Same norms,
+with the strip as the region.
+
+`--aggregate` writes, for each mode, the interval $[\min,\max]$ over the runs of every pooled metric
+(`comparison_table.md`) and of the maximal absolute error at every level (`comparison_table_by_level.md`).
 
 ## 6. Tests (`test/pricing/test_double_barrier.py`, float64)
 
@@ -108,6 +135,7 @@ $\ell^1$ corner windows $|s-B_i|+\tau\le w$ ($w=0.1$) and outside them, and $|\P
 | Traces of $\Phi$, random $\Psi_\theta$ (3 seeds), $\tau\in[10^{-8},1]$ (400 points), lid on 999 points | $\max\lvert\Phi(B_d,t)\rvert=\max\lvert\Phi(B_u,t)\rvert=\max\lvert\Phi(s,T)-g\rvert=0$ |
 | `dko_put` with $U=50$ against `reiner_rubinstein_down_and_out_put` on $[B_d,2]$, $\tau\in\{10^{-3},0.1,0.5,1\}$ | $\le4.6\times10^{-16}$ |
 | `dko_put` against the values of the preparation document | equal to the printed digits |
+| Torch backend of `dko_put` against the numpy backend; its autograd $\Delta$, $\Gamma$ against central differences, $\tau\in\{10^{-4},10^{-2},0.5,1\}$ | values $\le7.5\times10^{-16}$; smallest difference-quotient discrepancy / scale $\le4.5\times10^{-6}$ ($\Gamma$, $\tau=10^{-4}$) |
 | Autograd residual of $\Phi$ against central differences, $\tau\in\{10^{-3},10^{-2},0.1,0.5,0.9\}$ | ratio of the errors at steps $(2,1)\times10^{-5}$: $4.005$; error at the finer step $/\max\lvert\mathcal L^{BS}\Phi\rvert=4.9\times10^{-6}$ |
 | Collocation mixture, $2\times10^5$ points | $\overline w=1.00008$ (5 standard errors: $0.011$) |
 | Smoke test of the script, modes E and P | artefacts written; mode E: $\lvert\Phi\rvert=0$ on both faces at every level |
@@ -130,7 +158,7 @@ collocation batches at the same master seed.
 
 Run directory `data/double_knock_out_put/<timestamp>_mode<E|P>_iters<N>_seed<k>_..._<dtype>/`:
 `training.log`, `metadata.yaml`, `checkpoint.pt` (resume with `--resume --out-dir <run_dir>`),
-`history.yaml`, `evaluation.npz` (grids, $\Phi$, $V$), `summary.yaml`, `models/model_best.pt`,
+`history.yaml`, `evaluation.npz` (grids, $\Phi$, $V$), `greeks.npz`, `summary.yaml`, `models/model_best.pt`,
 `models/model_last.pt`, `figures/`. `--replot` rebuilds the figures from `history.yaml`, `evaluation.npz` and
 `summary.yaml`; `--aggregate` writes `comparison_summary.yaml` and the figure of the errors by level of
 both modes from the `summary.yaml` files.
