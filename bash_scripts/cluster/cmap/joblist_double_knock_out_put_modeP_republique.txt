@@ -1,0 +1,8 @@
+# Test case 2 (double knock-out put), mode P, seeds 0-4, 50000 iterations, defaults of the script
+# (lambda 1 on the lid and both faces, 1024 boundary points per face, triangles 0.1, fraction 0.25, tau_min 1e-6).
+# republique (16 physical cores): at most 4 jobs x 4 threads; the fifth starts when one finishes.
+--mode P --seed 0 --iters 50000
+--mode P --seed 1 --iters 50000
+--mode P --seed 2 --iters 50000
+--mode P --seed 3 --iters 50000
+--mode P --seed 4 --iters 50000

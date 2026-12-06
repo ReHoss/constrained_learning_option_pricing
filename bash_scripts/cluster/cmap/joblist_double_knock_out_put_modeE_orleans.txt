@@ -1,0 +1,8 @@
+# Test case 2 (double knock-out put), mode E, seeds 0-4, 50000 iterations, defaults of the script
+# (delta0 0.05, delta1 0.15, triangles 0.1, fraction 0.25 per corner, tau_min 1e-6, float32).
+# orleans (20 physical cores): 5 jobs x 4 threads.
+--mode E --seed 0 --iters 50000
+--mode E --seed 1 --iters 50000
+--mode E --seed 2 --iters 50000
+--mode E --seed 3 --iters 50000
+--mode E --seed 4 --iters 50000
