@@ -116,6 +116,15 @@ REFERENCE_NUMBER_OF_IMAGES = 8
 EVALUATION_PRICE_POINTS = 401
 EVALUATION_TIME_TO_MATURITY_LEVELS = tuple(10.0 ** (-6.0 + k / 2.0) for k in range(13))
 MODES = ("E", "P")
+#: Price strips of the Greek evaluation: [B_d, B_d + width] and [B_u - width, B_u], faces included.
+GREEK_STRIP_WIDTH = 0.05
+GREEK_STRIP_POINTS = 101
+#: Clustered points per barrier of the evaluation grids, uniform in the similarity variable on (0, xi_max],
+#: xi_max = min(SIMILARITY_VARIABLE_MAX, xi at the far end of the interval).
+SIMILARITY_POINTS_PER_BARRIER = 50
+SIMILARITY_VARIABLE_MAX = 5.0
+#: Levels drawn in the per-run figures.
+LEVELS_SHOWN_IN_FIGURES = (1e-6, 1e-4, 1e-2, 1.0)
 
 DEVICE = torch.device("cpu")
 
@@ -243,66 +252,195 @@ def validation_losses(model: ETCNN, validation_set: dict, boundary_validation_se
 # Evaluation against the reference
 # ---------------------------------------------------------------------------------------------------
 
-def evaluate_against_reference(model: ETCNN, contract: DoubleBarrierContract, corner_window: float) -> dict:
-    """Price errors on the levels tau_k of a uniform price grid of [B_d, B_u] (faces included).
+def level_price_grid(lower_end: float, upper_end: float, barrier_side: str | None, contract: DoubleBarrierContract,
+                     time_to_maturity: float, number_of_uniform_points: int) -> np.ndarray:
+    r"""Sorted float64 price grid of one level: ``number_of_uniform_points`` uniform points of
+    ``[lower_end, upper_end]`` (end points included), and, at each barrier of ``barrier_side`` (``"both"``,
+    ``"lower"`` or ``"upper"``), :data:`SIMILARITY_POINTS_PER_BARRIER` points uniform in the similarity variable
+    :math:`\xi_i\in(0,\xi_{\max}]`, :math:`s = B_d e^{\xi\sigma\sqrt{2\tau}}` or :math:`s = B_u e^{-\xi\sigma\sqrt{2\tau}}`,
+    with :math:`\xi_{\max} = \min(5, \xi_i(m))`, :math:`m` the far end of the interval seen from the barrier (the
+    midpoint of the corridor for the price grid). The clustered points resolve the corner layer, of width
+    :math:`\sigma B_i\sqrt{2\tau}` (:math:`2.5\cdot10^{-4}` at :math:`B_d`, :math:`\tau=10^{-6}`), which the uniform
+    points do not resolve at small :math:`\tau`."""
+    scale = contract.volatility * math.sqrt(2.0 * time_to_maturity)
+    points = [np.linspace(lower_end, upper_end, number_of_uniform_points)]
+    fraction = np.arange(1, SIMILARITY_POINTS_PER_BARRIER + 1) / SIMILARITY_POINTS_PER_BARRIER
+    if barrier_side in ("both", "lower"):
+        far_end = 0.5 * (contract.lower_barrier + contract.upper_barrier) if barrier_side == "both" else upper_end
+        similarity_max = min(SIMILARITY_VARIABLE_MAX, math.log(far_end / contract.lower_barrier) / scale)
+        points.append(contract.lower_barrier * np.exp(fraction * similarity_max * scale))
+    if barrier_side in ("both", "upper"):
+        far_end = 0.5 * (contract.lower_barrier + contract.upper_barrier) if barrier_side == "both" else lower_end
+        similarity_max = min(SIMILARITY_VARIABLE_MAX, math.log(contract.upper_barrier / far_end) / scale)
+        points.append(contract.upper_barrier * np.exp(-fraction * similarity_max * scale))
+    return np.sort(np.concatenate(points))
 
-    The model is evaluated in the training dtype; the reference is evaluated in float64 at the time to
-    maturity the model actually sees, T - t with t rounded to the training dtype (``tau_effective``).
-    Windows: the l1 corner windows (s - B_d) + tau <= w and (B_u - s) + tau <= w, and their complement.
+
+def region_error_metrics(s: np.ndarray, learned: np.ndarray, reference: np.ndarray, masks: dict) -> dict:
+    r"""Error metrics of :math:`e = \text{learned} - \text{reference}` on levels ``k`` (rows) of sorted price grids.
+
+    For a region :math:`R` (``masks[name]``, one boolean row per level, contiguous in :math:`s`), with
+    :math:`R_k` its trace on level :math:`k` and :math:`K_R` the levels where :math:`R_k` is not empty:
+
+    - per level: :math:`\|e\|_{L^2(R_k)} = (\int_{R_k}e^2\,ds)^{1/2}` and the relative
+      :math:`\|e\|_{L^2(R_k)}/\|V\|_{L^2(R_k)}`, the integrals by the trapezoidal rule on the grid points of
+      :math:`R_k`, and :math:`\max_{R_k}|e|`;
+    - pooled: :math:`(|K_R|^{-1}\sum_{k\in K_R}\int_{R_k}e^2\,ds)^{1/2}`, the relative
+      :math:`(\sum_k\int_{R_k}e^2/\sum_k\int_{R_k}V^2)^{1/2}`, and :math:`\max_R|e|`.
+    """
+    error = learned - reference
+    pooled, per_level = {}, [dict() for _ in range(s.shape[0])]
+    for name, mask in masks.items():
+        error_integrals, reference_integrals, maxima = [], [], []
+        for level in range(s.shape[0]):
+            row = mask[level]
+            if not row.any():
+                per_level[level][name] = None
+                continue
+            squared_error = float(np.trapezoid(error[level, row] ** 2, s[level, row])) if row.sum() > 1 else 0.0
+            squared_reference = float(np.trapezoid(reference[level, row] ** 2, s[level, row])) if row.sum() > 1 else 0.0
+            maximum = float(np.abs(error[level, row]).max())
+            error_integrals.append(squared_error)
+            reference_integrals.append(squared_reference)
+            maxima.append(maximum)
+            per_level[level][name] = {
+                "number_of_points": int(row.sum()),
+                "l2_error": math.sqrt(squared_error),
+                "relative_l2_error": math.sqrt(squared_error / squared_reference) if squared_reference > 0 else None,
+                "max_abs_error": maximum,
+                "max_abs_reference": float(np.abs(reference[level, row]).max()),
+            }
+        pooled[name] = {
+            "number_of_levels": len(maxima),
+            "l2_error": math.sqrt(sum(error_integrals) / len(error_integrals)),
+            "relative_l2_error": (math.sqrt(sum(error_integrals) / sum(reference_integrals))
+                                  if sum(reference_integrals) > 0 else None),
+            "max_abs_error": max(maxima),
+            "max_abs_reference": float(max(np.abs(reference[level, mask[level]]).max()
+                                           for level in range(s.shape[0]) if mask[level].any())),
+        }
+    return {"pooled": pooled, "per_level": per_level}
+
+
+def evaluate_against_reference(model: ETCNN, contract: DoubleBarrierContract, corner_window: float) -> dict:
+    r"""Price errors at the 13 levels :math:`\tau_k = 10^{-6+k/2}` on the grid of :func:`level_price_grid`
+    (401 uniform points of :math:`[B_d, B_u]`, faces included, and 50 points uniform in each similarity variable).
+
+    The model is evaluated in the training dtype; the reference in float64 at the prices and time to maturity the
+    model sees (rounded to the training dtype). Regions (:func:`region_error_metrics`): the whole corridor, the
+    :math:`\ell^1` corner windows :math:`(s-B_d)+\tau\le w` and :math:`(B_u-s)+\tau\le w`, and the complement of
+    both windows. Also recorded: :math:`|\Phi|` at the two faces.
     """
     dtype = torch.get_default_dtype()
-    s_grid = torch.linspace(contract.lower_barrier, contract.upper_barrier, EVALUATION_PRICE_POINTS, dtype=torch.float64)
-    s_model = s_grid.to(dtype)
-    s_seen = s_model.to(torch.float64).numpy()
     levels = np.asarray(EVALUATION_TIME_TO_MATURITY_LEVELS)
-    learned = np.empty((levels.size, s_grid.numel()))
-    reference = np.empty_like(learned)
+    grids = [level_price_grid(contract.lower_barrier, contract.upper_barrier, "both", contract, tau, EVALUATION_PRICE_POINTS)
+             for tau in levels]
+    s_seen = np.empty((levels.size, grids[0].size))
+    learned, reference = np.empty_like(s_seen), np.empty_like(s_seen)
     tau_effective = np.empty(levels.size)
     model.eval()
     with torch.no_grad():
         for index, tau in enumerate(levels):
+            s_model = torch.from_numpy(grids[index]).to(dtype)
             t_model = torch.full_like(s_model, contract.maturity - tau)
             tau_effective[index] = contract.maturity - float(t_model[0].to(torch.float64))
+            s_seen[index] = s_model.to(torch.float64).numpy()
             learned[index] = evaluate_trial_solution(model, s_model, t_model).to(torch.float64).numpy()
-            reference[index] = dko_put(s_seen, tau_effective[index], K=contract.strike, B=contract.lower_barrier,
+            reference[index] = dko_put(s_seen[index], tau_effective[index], K=contract.strike, B=contract.lower_barrier,
                                        U=contract.upper_barrier, r=contract.rate, sigma=contract.volatility,
                                        n_max=REFERENCE_NUMBER_OF_IMAGES)
     model.train()
-    error = learned - reference
-    lower_window = (s_seen[None, :] - contract.lower_barrier) + tau_effective[:, None] <= corner_window
-    upper_window = (contract.upper_barrier - s_seen[None, :]) + tau_effective[:, None] <= corner_window
-    outside = ~(lower_window | upper_window)
+    arrays = {"s_grid": s_seen, "time_to_maturity_levels": levels, "time_to_maturity_effective": tau_effective,
+              "learned": learned, "reference": reference}
+    metrics = price_error_metrics(arrays, contract, corner_window)
+    return {"metrics": metrics, "arrays": arrays}
 
-    def masked_max(values: np.ndarray, mask: np.ndarray) -> float:
-        return float(np.abs(values[mask]).max()) if mask.any() else float("nan")
 
-    per_level = []
-    for index in range(levels.size):
-        norm = float(np.linalg.norm(reference[index]))
-        per_level.append({
-            "time_to_maturity": float(levels[index]),
-            "time_to_maturity_effective": float(tau_effective[index]),
-            "relative_l2_price_error": float(np.linalg.norm(error[index]) / norm) if norm > 0 else float("nan"),
-            "max_abs_price_error": float(np.abs(error[index]).max()),
-            "max_abs_price_error_lower_corner_window": masked_max(error[index], lower_window[index]),
-            "max_abs_price_error_upper_corner_window": masked_max(error[index], upper_window[index]),
-            "max_abs_price_error_outside_corner_windows": masked_max(error[index], outside[index]),
-            "max_abs_value_on_lower_face": float(abs(learned[index, 0])),
-            "max_abs_value_on_upper_face": float(abs(learned[index, -1])),
-        })
-    return {
-        "per_level": per_level,
-        "max_abs_price_error_all_levels": float(np.abs(error).max()),
-        "max_abs_price_error_outside_corner_windows_all_levels": masked_max(error, outside),
-        "relative_l2_price_error_at_time_zero": per_level[-1]["relative_l2_price_error"],
-        "max_abs_price_error_at_time_zero": per_level[-1]["max_abs_price_error"],
-        "arrays": {"s_grid": s_seen, "time_to_maturity_levels": levels, "time_to_maturity_effective": tau_effective,
-                   "learned": learned, "reference": reference},
-    }
+def price_error_metrics(arrays: dict, contract: DoubleBarrierContract, corner_window: float) -> dict:
+    """Metrics of :func:`evaluate_against_reference`, computed from its saved arrays only."""
+    s = arrays["s_grid"]
+    tau = arrays["time_to_maturity_effective"][:, None]
+    lower = (s - contract.lower_barrier) + tau <= corner_window
+    upper = (contract.upper_barrier - s) + tau <= corner_window
+    masks = {"whole_corridor": np.ones_like(lower), "lower_corner_window": lower, "upper_corner_window": upper,
+             "outside_corner_windows": ~(lower | upper)}
+    metrics = region_error_metrics(s, arrays["learned"], arrays["reference"], masks)
+    for level, row in enumerate(metrics["per_level"]):
+        row["time_to_maturity"] = float(arrays["time_to_maturity_levels"][level])
+        row["time_to_maturity_effective"] = float(arrays["time_to_maturity_effective"][level])
+        row["abs_value_on_lower_face"] = float(abs(arrays["learned"][level, 0]))
+        row["abs_value_on_upper_face"] = float(abs(arrays["learned"][level, -1]))
+    return metrics
+
+
+def reference_price_and_greeks(s: np.ndarray, time_to_maturity: float, contract: DoubleBarrierContract
+                               ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(V, Delta, Gamma) of dko_put in float64, the derivatives by automatic differentiation of the image series
+    (torch backend of the reference module; checked against the numpy backend and finite differences in
+    test/pricing/test_double_barrier.py)."""
+    s_tensor = torch.tensor(s, dtype=torch.float64, requires_grad=True)
+    value = dko_put(s_tensor, torch.tensor(time_to_maturity, dtype=torch.float64), K=contract.strike,
+                    B=contract.lower_barrier, U=contract.upper_barrier, r=contract.rate, sigma=contract.volatility,
+                    n_max=REFERENCE_NUMBER_OF_IMAGES, xp=torch, ndtr=torch.special.ndtr)
+    (delta,) = torch.autograd.grad(value.sum(), s_tensor, create_graph=True)
+    (gamma,) = torch.autograd.grad(delta.sum(), s_tensor)
+    return value.detach().numpy(), delta.detach().numpy(), gamma.detach().numpy()
+
+
+def trial_solution_greeks(model: ETCNN, s: torch.Tensor, t: torch.Tensor) -> tuple[np.ndarray, np.ndarray]:
+    """(d_s Phi, d_ss Phi) by automatic differentiation, in the training dtype, returned in float64."""
+    s = s.detach().clone().requires_grad_(True)
+    value = evaluate_trial_solution(model, s, t.detach())
+    (delta,) = torch.autograd.grad(value.sum(), s, create_graph=True)
+    (gamma,) = torch.autograd.grad(delta.sum(), s)
+    return delta.detach().to(torch.float64).numpy(), gamma.detach().to(torch.float64).numpy()
+
+
+def evaluate_greeks_near_barriers(model: ETCNN, contract: DoubleBarrierContract) -> dict:
+    r"""Delta and Gamma of :math:`\Phi` and of the reference on the strips :math:`[B_d, B_d + 0.05]` and
+    :math:`[B_u - 0.05, B_u]`, at the 13 levels :math:`\tau_k`; per strip and level, 101 uniform points (faces
+    included) and 50 points uniform in the similarity variable of the strip's barrier (:func:`level_price_grid`).
+    Metrics of :func:`region_error_metrics` on each strip, for each Greek. The reference is evaluated at the
+    prices and time to maturity the model sees.
+    """
+    dtype = torch.get_default_dtype()
+    levels = np.asarray(EVALUATION_TIME_TO_MATURITY_LEVELS)
+    strips = {"lower": (contract.lower_barrier, contract.lower_barrier + GREEK_STRIP_WIDTH),
+              "upper": (contract.upper_barrier - GREEK_STRIP_WIDTH, contract.upper_barrier)}
+    arrays, pooled, per_level = {"time_to_maturity_levels": levels}, {}, [dict() for _ in levels]
+    model.eval()
+    for name, (lower_end, upper_end) in strips.items():
+        grids = [level_price_grid(lower_end, upper_end, name, contract, tau, GREEK_STRIP_POINTS) for tau in levels]
+        shape = (levels.size, grids[0].size)
+        s_seen, model_delta, model_gamma, reference_delta, reference_gamma = (np.empty(shape) for _ in range(5))
+        tau_effective = np.empty(levels.size)
+        for index, tau in enumerate(levels):
+            s_model = torch.from_numpy(grids[index]).to(dtype)
+            t_model = torch.full_like(s_model, contract.maturity - tau)
+            tau_effective[index] = contract.maturity - float(t_model[0].to(torch.float64))
+            s_seen[index] = s_model.to(torch.float64).numpy()
+            model_delta[index], model_gamma[index] = trial_solution_greeks(model, s_model, t_model)
+            _, reference_delta[index], reference_gamma[index] = reference_price_and_greeks(
+                s_seen[index], tau_effective[index], contract)
+        arrays.update({f"{name}_strip_s": s_seen, f"{name}_strip_time_to_maturity_effective": tau_effective,
+                       f"{name}_strip_model_delta": model_delta, f"{name}_strip_model_gamma": model_gamma,
+                       f"{name}_strip_reference_delta": reference_delta,
+                       f"{name}_strip_reference_gamma": reference_gamma})
+        everywhere = {"strip": np.ones(shape, dtype=bool)}
+        for greek, learned, reference in (("delta", model_delta, reference_delta), ("gamma", model_gamma, reference_gamma)):
+            metrics = region_error_metrics(s_seen, learned, reference, everywhere)
+            pooled[f"{name}_strip_{greek}"] = metrics["pooled"]["strip"]
+            for level in range(levels.size):
+                per_level[level][f"{name}_strip_{greek}"] = metrics["per_level"][level]["strip"]
+    model.train()
+    for level, tau in enumerate(levels):
+        per_level[level]["time_to_maturity"] = float(tau)
+    return {"metrics": {"pooled": pooled, "per_level": per_level}, "arrays": arrays}
+
 
 
 # ---------------------------------------------------------------------------------------------------
-# Figures (built only from saved artefacts: history.yaml, evaluation.npz, summary.yaml)
+# Figures (built only from saved artefacts: history.yaml, evaluation.npz, greeks.npz, summary.yaml)
 # ---------------------------------------------------------------------------------------------------
 
 FORMULA_TEXT_MODE_E = (
@@ -346,15 +484,19 @@ def plot_training_history(history: dict, mode: str, out_path: Path) -> None:
     plt.close(fig)
 
 
+def _shown_levels(levels: np.ndarray) -> list[int]:
+    return [index for index, tau in enumerate(levels)
+            if any(math.isclose(tau, x, rel_tol=1e-9) for x in LEVELS_SHOWN_IN_FIGURES)]
+
+
 def plot_price_and_error_slices(arrays: dict, mode: str, out_path: Path) -> None:
-    s = arrays["s_grid"]
     levels = arrays["time_to_maturity_levels"]
-    shown = [index for index, tau in enumerate(levels) if any(math.isclose(tau, x, rel_tol=1e-9)
-                                                              for x in (1e-6, 1e-4, 1e-2, 1.0))]
+    shown = _shown_levels(levels)
     colours = plt.cm.viridis(np.linspace(0.05, 0.85, len(shown)))
     fig, (ax_price, ax_error) = plt.subplots(1, 2, figsize=(11, 5.4))
     fig.subplots_adjust(bottom=0.3, wspace=0.3)
     for colour, index in zip(colours, shown):
+        s = arrays["s_grid"][index]
         label = rf"$\tau=10^{{{round(math.log10(levels[index]))}}}$"
         ax_price.plot(s, arrays["learned"][index], color=colour, lw=1.5, label=f"Trained, {label}")
         ax_price.plot(s, arrays["reference"][index], color=colour, lw=1.0, ls="--", label=f"Reference, {label}")
@@ -376,19 +518,47 @@ def plot_price_and_error_slices(arrays: dict, mode: str, out_path: Path) -> None
 
 
 def plot_errors_by_level(summary: dict, mode: str, out_path: Path) -> None:
-    levels = [row["time_to_maturity"] for row in summary["evaluation"]["per_level"]]
+    rows = summary["price"]["per_level"]
     fig, ax = plt.subplots(figsize=(10.5, 5.4))
     fig.subplots_adjust(bottom=0.3)
-    for key, colour, label in (("max_abs_price_error_lower_corner_window", "tab:blue", "Lower corner window"),
-                               ("max_abs_price_error_upper_corner_window", "tab:orange", "Upper corner window"),
-                               ("max_abs_price_error_outside_corner_windows", "tab:green", "Outside both windows")):
-        ax.loglog(levels, [row[key] for row in summary["evaluation"]["per_level"]], color=colour, marker="o",
-                  lw=1.4, label=label)
+    for region, colour, label in (("lower_corner_window", "tab:blue", "Lower corner window"),
+                                  ("upper_corner_window", "tab:orange", "Upper corner window"),
+                                  ("outside_corner_windows", "tab:green", "Outside both windows")):
+        pairs = [(row["time_to_maturity"], row[region]["max_abs_error"]) for row in rows if row[region] is not None]
+        ax.loglog(*zip(*pairs), color=colour, marker="o", lw=1.4, label=label)
     ax.set_xlabel(r"Time to maturity $\tau$")
-    ax.set_ylabel(r"$\max|e(\cdot,T-\tau)|$")
+    ax.set_ylabel(r"$\max|e(\cdot,T-\tau)|$ on the region")
     ax.set_title(f"Maximal absolute price error by level, mode {mode}")
     legend = ax.legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), fontsize=8)
     finalize_figure(fig, out_path, legends=[legend], formula=formula_text_for_mode(mode), axes=[ax])
+    plt.close(fig)
+
+
+FORMULA_TEXT_GREEKS = (
+    r"Greeks: $\Delta=\partial_s$, $\Gamma=\partial_{ss}$ of $\Phi$ (automatic differentiation, training dtype) and of $V$ "
+    r"(automatic differentiation of the image series, float64), on $[B_d,B_d+0.05]$ and $[B_u-0.05,B_u]$"
+)
+
+
+def plot_greek_errors_near_barriers(arrays: dict, mode: str, out_path: Path) -> None:
+    levels = arrays["time_to_maturity_levels"]
+    shown = _shown_levels(levels)
+    colours = plt.cm.viridis(np.linspace(0.05, 0.85, len(shown)))
+    fig, axes = plt.subplots(2, 2, figsize=(11, 7.6))
+    fig.subplots_adjust(bottom=0.24, hspace=0.35, wspace=0.3)
+    for column, strip in enumerate(("lower", "upper")):
+        for row, (greek, symbol) in enumerate((("delta", r"\Delta"), ("gamma", r"\Gamma"))):
+            ax = axes[row, column]
+            error = np.abs(arrays[f"{strip}_strip_model_{greek}"] - arrays[f"{strip}_strip_reference_{greek}"])
+            for colour, index in zip(colours, shown):
+                ax.semilogy(arrays[f"{strip}_strip_s"][index], error[index] + 1e-300, color=colour, lw=1.3,
+                            label=rf"$\tau=10^{{{round(math.log10(levels[index]))}}}$")
+            ax.set_xlabel("Price $s$")
+            ax.set_ylabel(rf"$|{symbol}_\Phi-{symbol}_V|$")
+            ax.set_title(f"{'Lower' if strip == 'lower' else 'Upper'} barrier, {greek.capitalize()}, mode {mode}")
+    legend = axes[0, 1].legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), fontsize=8)
+    finalize_figure(fig, out_path, legends=[legend],
+                    formula=formula_text_for_mode(mode) + "\n" + FORMULA_TEXT_GREEKS, axes=list(axes.ravel()))
     plt.close(fig)
 
 
@@ -405,11 +575,20 @@ def replot_run(run_dir: Path) -> None:
     plot_training_history(history, mode, figures / "training_history.png")
     plot_price_and_error_slices(arrays, mode, figures / "price_and_error_slices.png")
     plot_errors_by_level(summary, mode, figures / "errors_by_level.png")
+    if (run_dir / "greeks.npz").exists():
+        plot_greek_errors_near_barriers(dict(np.load(run_dir / "greeks.npz")), mode,
+                                        figures / "greek_errors_near_barriers.png")
     logger.info(f"figures rebuilt from the saved artefacts in {figures}")
 
 
+def _interval(values: list) -> list:
+    finite = [v for v in values if v is not None]
+    return [min(finite), max(finite)] if finite else [None, None]
+
+
 def aggregate_runs(run_dirs: list[Path], out_dir: Path | None) -> None:
-    """Comparison of several runs (modes, seeds) from their summary.yaml files only."""
+    """Comparison of several runs (modes, seeds) from their summary.yaml files only: interval [min, max] over the
+    runs of each mode for every pooled metric (and every per-level maximal error), a Markdown table, a figure."""
     summaries = []
     for run_dir in run_dirs:
         with open(run_dir / "summary.yaml") as handle:
@@ -418,42 +597,76 @@ def aggregate_runs(run_dirs: list[Path], out_dir: Path | None) -> None:
         summaries.append(summary)
     out_dir = out_dir or (script_data_dir(__file__) / f"comparison_{datetime.now().astimezone().strftime('%Y%m%d_%H%M%S')}")
     (out_dir / "figures").mkdir(parents=True, exist_ok=True)
-    table = {}
-    for summary in summaries:
-        table.setdefault(summary["mode"], []).append({
-            "seed": summary["seed"], "run_dir": summary["run_dir"], "best_iteration": summary["best_iteration"],
-            "relative_l2_price_error_at_time_zero": summary["evaluation"]["relative_l2_price_error_at_time_zero"],
-            "max_abs_price_error_at_time_zero": summary["evaluation"]["max_abs_price_error_at_time_zero"],
-            "max_abs_price_error_all_levels": summary["evaluation"]["max_abs_price_error_all_levels"],
-            "max_abs_price_error_outside_corner_windows_all_levels":
-                summary["evaluation"]["max_abs_price_error_outside_corner_windows_all_levels"],
-        })
+    modes = sorted({s["mode"] for s in summaries})
+    by_mode = {mode: sorted((s for s in summaries if s["mode"] == mode), key=lambda s: s["seed"]) for mode in modes}
+    pooled_rows, level_rows = {}, {}
+    for mode, runs in by_mode.items():
+        for family in ("price", "greeks"):
+            for region, values in runs[0][family]["pooled"].items():
+                for metric in ("l2_error", "relative_l2_error", "max_abs_error", "max_abs_reference"):
+                    key = (family, region, metric)
+                    pooled_rows.setdefault(key, {})[mode] = _interval([r[family]["pooled"][region][metric] for r in runs])
+            for level_index, row in enumerate(runs[0][family]["per_level"]):
+                for region, values in row.items():
+                    is_region = values is None or isinstance(values, dict)
+                    if not is_region:  # time to maturity and face values: not regions
+                        continue
+                    key = (family, region, row["time_to_maturity"])
+                    level_rows.setdefault(key, {})[mode] = _interval(
+                        [r[family]["per_level"][level_index][region]["max_abs_error"]
+                         if r[family]["per_level"][level_index][region] is not None else None for r in runs])
+    record = {"runs": {mode: [{"seed": r["seed"], "run_dir": r["run_dir"], "best_iteration": r["best_iteration"],
+                               "best_validation_loss": r["best_validation_loss"]} for r in runs]
+                       for mode, runs in by_mode.items()},
+              "pooled_min_max": [{"family": k[0], "region": k[1], "metric": k[2], **v} for k, v in pooled_rows.items()],
+              "per_level_max_abs_error_min_max": [{"family": k[0], "region": k[1], "time_to_maturity": k[2], **v}
+                                                  for k, v in level_rows.items()]}
     with open(out_dir / "comparison_summary.yaml", "w") as handle:
-        yaml.safe_dump({"runs": table}, handle, sort_keys=False)
-    keys = (("max_abs_price_error_lower_corner_window", "Lower corner window"),
-            ("max_abs_price_error_upper_corner_window", "Upper corner window"),
-            ("max_abs_price_error_outside_corner_windows", "Outside both windows"))
-    fig, axes = plt.subplots(1, 3, figsize=(14, 6.0), sharey=True)
-    fig.subplots_adjust(bottom=0.36)
+        yaml.safe_dump(record, handle, sort_keys=False)
+
+    def cell(value: list | None) -> str:
+        return "-" if value is None or value[0] is None else f"[{value[0]:.3e}, {value[1]:.3e}]"
+    header = "| Quantity | Region | Metric | " + " | ".join(
+        f"Mode {m}, [min, max] over seeds {[r['seed'] for r in by_mode[m]]}" for m in modes) + " |"
+    lines = [header, "|---|---|---|" + "---|" * len(modes)]
+    lines += [f"| {k[0]} | {k[1]} | {k[2]} | " + " | ".join(cell(v.get(m)) for m in modes) + " |"
+              for k, v in pooled_rows.items()]
+    (out_dir / "comparison_table.md").write_text("\n".join(lines) + "\n")
+    header = "| Quantity | Region | tau | " + " | ".join(f"Mode {m}, max abs error [min, max]" for m in modes) + " |"
+    lines = [header, "|---|---|---|" + "---|" * len(modes)]
+    lines += [f"| {k[0]} | {k[1]} | {k[2]:.3g} | " + " | ".join(cell(v.get(m)) for m in modes) + " |"
+              for k, v in sorted(level_rows.items(), key=lambda item: (item[0][0], item[0][1], item[0][2]))]
+    (out_dir / "comparison_table_by_level.md").write_text("\n".join(lines) + "\n")
+
+    regions = (("price", "lower_corner_window", "Price, lower corner window"),
+               ("price", "upper_corner_window", "Price, upper corner window"),
+               ("price", "outside_corner_windows", "Price, outside both windows"),
+               ("greeks", "lower_strip_delta", "Delta, lower strip"), ("greeks", "upper_strip_delta", "Delta, upper strip"),
+               ("greeks", "lower_strip_gamma", "Gamma, lower strip"), ("greeks", "upper_strip_gamma", "Gamma, upper strip"))
+    fig, axes = plt.subplots(2, 4, figsize=(18, 9.5))
+    fig.subplots_adjust(bottom=0.25, hspace=0.35, wspace=0.3)
     colours = {"E": "tab:blue", "P": "tab:red"}
-    for ax, (key, title) in zip(axes, keys):
-        for mode in sorted(table):
-            mode_summaries = [s for s in summaries if s["mode"] == mode]
-            levels = [row["time_to_maturity"] for row in mode_summaries[0]["evaluation"]["per_level"]]
-            values = np.array([[row[key] for row in s["evaluation"]["per_level"]] for s in mode_summaries])
-            ax.loglog(levels, np.median(values, axis=0), color=colours.get(mode, "k"), marker="o", lw=1.5,
-                      label=f"Mode {mode}, median over {len(mode_summaries)} seed(s)")
-            ax.fill_between(levels, values.min(axis=0), values.max(axis=0), color=colours.get(mode, "k"), alpha=0.2,
-                            label=f"Mode {mode}, minimum to maximum")
+    for ax, (family, region, title) in zip(axes.ravel(), regions):
+        for mode in modes:
+            keys = sorted(k for k in level_rows if k[0] == family and k[1] == region)
+            pairs = [(k[2], level_rows[k][mode]) for k in keys if level_rows[k][mode][0] is not None]
+            if not pairs:
+                continue
+            levels = [p[0] for p in pairs]
+            ax.fill_between(levels, [p[1][0] for p in pairs], [p[1][1] for p in pairs], color=colours.get(mode, "k"),
+                            alpha=0.3, label=f"Mode {mode}, [min, max] over {len(by_mode[mode])} seed(s)")
+            ax.loglog(levels, [p[1][1] for p in pairs], color=colours.get(mode, "k"), lw=1.0)
+            ax.loglog(levels, [p[1][0] for p in pairs], color=colours.get(mode, "k"), lw=1.0)
         ax.set_title(title)
         ax.set_xlabel(r"Time to maturity $\tau$")
-    axes[0].set_ylabel(r"$\max|e(\cdot,T-\tau)|$")
-    legend = axes[-1].legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), fontsize=8)
+        ax.set_ylabel("Maximal absolute error")
+    axes.ravel()[-1].axis("off")
+    legend = axes.ravel()[-1].legend(*axes[0, 0].get_legend_handles_labels(), loc="center", fontsize=9)
     note = ("Modes E and P minimise different objectives (P adds three boundary penalties): their loss values are "
-            "not comparable; the price errors are.")
-    finalize_figure(fig, out_dir / "figures" / "price_error_by_level_modes.png", legends=[legend],
-                    formula=FORMULA_TEXT_MODE_E + "\n" + FORMULA_TEXT_MODE_P + "\n" + FORMULA_TEXT_REFERENCE + "\n" + note,
-                    axes=list(axes))
+            "not comparable; the price and Greek errors are.")
+    finalize_figure(fig, out_dir / "figures" / "errors_by_level_modes.png", legends=[legend],
+                    formula=FORMULA_TEXT_MODE_E + "\n" + FORMULA_TEXT_MODE_P + "\n" + FORMULA_TEXT_REFERENCE + "\n"
+                    + FORMULA_TEXT_GREEKS + "\n" + note, axes=list(axes.ravel()))
     plt.close(fig)
     logger.info(f"comparison of {len(summaries)} run(s) written to {out_dir}")
 
@@ -766,17 +979,28 @@ def main() -> None:
                 f"{wall_clock / max(iterations_done, 1):.4f} s per iteration")
 
     evaluation = evaluate_against_reference(model, contract, args.corner_window)
-    np.savez(out_dir / "evaluation.npz", **evaluation.pop("arrays"))
-    for row in evaluation["per_level"]:
-        logger.info(f"  tau={row['time_to_maturity']:.3g}: relative L2 {row['relative_l2_price_error']:.4e}, max "
-                    f"{row['max_abs_price_error']:.4e} (lower window {row['max_abs_price_error_lower_corner_window']:.4e}, "
-                    f"upper window {row['max_abs_price_error_upper_corner_window']:.4e}, outside "
-                    f"{row['max_abs_price_error_outside_corner_windows']:.4e}); |Phi| on the faces "
-                    f"{row['max_abs_value_on_lower_face']:.3e}, {row['max_abs_value_on_upper_face']:.3e}")
+    np.savez(out_dir / "evaluation.npz", **evaluation["arrays"])
+    greeks = evaluate_greeks_near_barriers(model, contract)
+    np.savez(out_dir / "greeks.npz", **greeks["arrays"])
+    for family, metrics in (("price", evaluation["metrics"]), ("greeks", greeks["metrics"])):
+        for region, values in metrics["pooled"].items():
+            logger.info(f"  {family}, {region}, pooled over the levels: {values}")
+        for row in metrics["per_level"]:
+            maxima = {k: (None if v is None else f"{v['max_abs_error']:.3e}") for k, v in row.items() if isinstance(v, dict)
+                      or v is None}
+            logger.info(f"  {family}, tau={row['time_to_maturity']:.3g}: maximal absolute errors {maxima}")
     summary = {"mode": args.mode, "seed": args.seed, "iterations": args.iters,
                "best_validation_loss": best["validation_loss"], "best_iteration": best["iteration"],
                "wall_clock_seconds": wall_clock, "seconds_per_iteration": wall_clock / max(iterations_done, 1),
-               "number_of_parameters": number_of_parameters, "evaluation": evaluation}
+               "number_of_parameters": number_of_parameters,
+               "evaluation_grid": {"time_to_maturity_levels": list(EVALUATION_TIME_TO_MATURITY_LEVELS),
+                                   "price": f"{EVALUATION_PRICE_POINTS} uniform points of [B_d, B_u] and "
+                                            f"{SIMILARITY_POINTS_PER_BARRIER} points uniform in each similarity variable",
+                                   "greek_strips": f"[B_d, B_d + {GREEK_STRIP_WIDTH}] and [B_u - {GREEK_STRIP_WIDTH}, B_u], "
+                                                   f"{GREEK_STRIP_POINTS} uniform points and "
+                                                   f"{SIMILARITY_POINTS_PER_BARRIER} in the similarity variable",
+                                   "corner_window": args.corner_window},
+               "price": evaluation["metrics"], "greeks": greeks["metrics"]}
     with open(out_dir / "summary.yaml", "w") as handle:
         yaml.safe_dump(summary, handle, sort_keys=False)
     with open(out_dir / "history.yaml", "w") as handle:

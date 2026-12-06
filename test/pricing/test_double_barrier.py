@@ -112,6 +112,33 @@ def test_dko_put_reproduces_the_values_of_the_preparation_document():
     np.testing.assert_allclose(at_the_middle, [0.2497, 0.2340, 0.0846, 0.0216], rtol=0, atol=5e-5)
 
 
+@pytest.mark.parametrize("tau", [1e-4, 1e-2, 0.5, 1.0])
+def test_torch_backend_of_dko_put_and_its_greeks(tau):
+    """The torch backend of dko_put equals the numpy one (float64), and its autograd Delta and Gamma agree with
+    central differences of the numpy backend, at prices at distance >= 0.002 from the faces. The difference
+    quotients have a truncation error that decreases with the step and a rounding error that increases (dominant
+    for Gamma at tau >= 1e-2), so the smallest discrepancy over the steps {1, 2, 4} x 1e-6 (Delta) and
+    {1, 2, 4} x 1e-5 (Gamma) must be below 1e-4 of max |Greek|."""
+    s = np.linspace(CONTRACT.lower_barrier + 0.002, CONTRACT.upper_barrier - 0.002, 301)
+    s_tensor = torch.tensor(s, requires_grad=True)
+    value = dko_put(s_tensor, torch.tensor(tau), K=CONTRACT.strike, B=CONTRACT.lower_barrier, U=CONTRACT.upper_barrier,
+                    r=CONTRACT.rate, sigma=CONTRACT.volatility, n_max=8, xp=torch, ndtr=torch.special.ndtr)
+    np.testing.assert_allclose(value.detach().numpy(), _dko(s, tau), rtol=0, atol=1e-15)
+    (delta,) = torch.autograd.grad(value.sum(), s_tensor, create_graph=True)
+    (gamma,) = torch.autograd.grad(delta.sum(), s_tensor)
+    delta, gamma = delta.detach().numpy(), gamma.detach().numpy()
+
+    def delta_error(step):
+        return np.abs((_dko(s + step, tau) - _dko(s - step, tau)) / (2 * step) - delta).max()
+
+    def gamma_error(step):
+        return np.abs((_dko(s + step, tau) - 2 * _dko(s, tau) + _dko(s - step, tau)) / step**2 - gamma).max()
+
+    for error, step, scale in ((delta_error, 1e-6, np.abs(delta).max()), (gamma_error, 1e-5, np.abs(gamma).max())):
+        smallest = min(error(factor * step) for factor in (1, 2, 4))
+        assert smallest <= 1e-4 * scale, (smallest, scale)
+
+
 # ---------------------------------------------------------------------------------------------------
 # Autograd residual against finite differences
 # ---------------------------------------------------------------------------------------------------
@@ -180,11 +207,16 @@ def test_experiment_script_smoke(mode, tmp_path):
     assert completed.returncode == 0, completed.stderr[-4000:]
     with open(run_dir / "summary.yaml") as handle:
         summary = yaml.safe_load(handle)
-    assert summary["mode"] == mode and len(summary["evaluation"]["per_level"]) == 13
-    for name in ("checkpoint.pt", "history.yaml", "evaluation.npz", "metadata.yaml", "models/model_best.pt",
-                 "figures/training_history.png", "figures/price_and_error_slices.png", "figures/errors_by_level.png"):
+    assert summary["mode"] == mode and len(summary["price"]["per_level"]) == 13
+    assert set(summary["price"]["pooled"]) == {"whole_corridor", "lower_corner_window", "upper_corner_window",
+                                               "outside_corner_windows"}
+    assert set(summary["greeks"]["pooled"]) == {"lower_strip_delta", "lower_strip_gamma", "upper_strip_delta",
+                                                "upper_strip_gamma"}
+    for name in ("checkpoint.pt", "history.yaml", "evaluation.npz", "greeks.npz", "metadata.yaml", "models/model_best.pt",
+                 "figures/training_history.png", "figures/price_and_error_slices.png", "figures/errors_by_level.png",
+                 "figures/greek_errors_near_barriers.png"):
         assert (run_dir / name).exists(), name
     if mode == "E":
-        faces = [max(row["max_abs_value_on_lower_face"], row["max_abs_value_on_upper_face"])
-                 for row in summary["evaluation"]["per_level"]]
+        faces = [max(row["abs_value_on_lower_face"], row["abs_value_on_upper_face"])
+                 for row in summary["price"]["per_level"]]
         assert max(faces) == 0.0
