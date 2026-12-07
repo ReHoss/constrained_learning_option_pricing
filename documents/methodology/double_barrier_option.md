@@ -162,3 +162,24 @@ Run directory `data/double_knock_out_put/<timestamp>_mode<E|P>_iters<N>_seed<k>_
 `models/model_last.pt`, `figures/`. `--replot` rebuilds the figures from `history.yaml`, `evaluation.npz` and
 `summary.yaml`; `--aggregate` writes `comparison_summary.yaml` and the figure of the errors by level of
 both modes from the `summary.yaml` files.
+
+## 8. Diagnostic: mode E without its network term
+
+`experiments/python_scripts/exp_barrier_option/diagnostic_scripts/double_barrier_extension_without_network_against_mode_e_runs.py`
+evaluates $\Phi_0 = E_d + E_u + h$, the trial solution of mode E with $\Psi_\theta \equiv 0$ (the ETCNN of
+mode E with $g_1 = 0$), against `dko_put` with the evaluation functions of the script of Section 7 (same
+grids, strips and corner windows), in float32 and in float64. At each requested level $\tau$ it records the
+maximal absolute error of the price in each corner window and of $\Delta$ and $\Gamma$ on each strip, for
+$\Phi_0$ and for the trained mode-E runs (from their `summary.yaml`), and the maximum over the same region of
+$|\Phi_\theta - \Phi_0|$ and of the difference of the Greeks, i.e. of $d\,\Psi_\theta$ and of its first two
+derivatives in $s$ (from `evaluation.npz` and `greeks.npz`). It also records, for every run, the grid point
+$(s, \tau)$ of the maximal absolute price error outside both corner windows.
+
+```
+python3 experiments/python_scripts/exp_barrier_option/diagnostic_scripts/double_barrier_extension_without_network_against_mode_e_runs.py \
+    --run-dirs data/double_knock_out_put/<timestamp>_modeE_* --num-threads 4
+```
+
+Outputs in `data/double_barrier_extension_without_network_against_mode_e_runs/<timestamp>/`: `diagnostic.log`,
+`extension_without_network.npz`, `summary.yaml`, `table.md` (`--replot <out_dir>` rebuilds `table.md` from
+`summary.yaml`).
