@@ -131,13 +131,23 @@ $$
 the integral by the trapezoidal rule. Recorded as `price.relative_error_at_tau_1` in `summary.yaml`; for a summary
 written before this metric existed, `--aggregate` computes it from the saved `evaluation.npz`.
 
+**Boundary violation.** `double_barrier_boundary_constraint_violations` (`learning_option_pricing.pricing.double_barrier`)
+returns $\max|\Phi(s,T)-(K-s)^+|$ on the lid and $\max|\Phi(B_d,t)|$, $\max|\Phi(B_u,t)|$ on the faces, in the dtype
+of the model, on deterministic grids: for each half of the lid, the distance $x$ to its corner takes the union of a
+geometric grid of $[10^{-6},(B_u-B_d)/2]$ and a uniform grid of $(0,(B_u-B_d)/2]$ (2001 points each); for the faces,
+$\tau=T-t$ takes the same union on $[10^{-6},T]$ and $(0,T]$. The corners, where the lid and face data disagree, are
+excluded, as are the points that round onto a barrier or onto $T$ in the model dtype. Each maximum is also given
+outside the corner window ($x>w$, $\tau>w$). Recorded as `boundary_violation` in `summary.yaml` (end of training
+and `--reevaluate`). It is the two-barrier analogue of `boundary_constraint_violations` of the one-dimensional pilot.
+
 **Greeks.** $\Delta=\partial_s$ and $\Gamma=\partial_{ss}$ of $\Phi$ (automatic differentiation, evaluation dtype) and
 of $V$ (automatic differentiation of the torch backend of `dko_put`, float64), on the strips
 $[B_d,B_d+0.05]$ and $[B_u-0.05,B_u]$: per level, 101 uniform points and 50 points uniform in the
 similarity variable of the strip's barrier ($\xi_{\max}=\min(5,\xi(\text{far end of the strip}))$). Same norms,
 with the strip as the region.
 
-`--aggregate` writes, for each mode, the interval $[\min,\max]$ over the runs of every pooled metric
+`--aggregate` groups the runs by variant (mode E; mode P for each set of penalty weights) and writes, for each
+variant, the interval $[\min,\max]$ over the seeds of every pooled metric
 (`comparison_table.md`) and of the maximal absolute error at every level (`comparison_table_by_level.md`).
 
 ## 6. Tests (`test/pricing/test_double_barrier.py`, float64)
