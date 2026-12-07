@@ -465,8 +465,9 @@ def formula_text_for_mode(mode: str) -> str:
 
 
 def plot_training_history(history: dict, mode: str, out_path: Path) -> None:
-    fig, ax = plt.subplots(figsize=(10.5, 5.4))
-    fig.subplots_adjust(bottom=0.3)
+    fig, ax = plt.subplots(figsize=(11.5, 5.4))
+    # The right margin is reserved for the legend placed outside the axes.
+    fig.subplots_adjust(bottom=0.3, right=0.75)
     ax.semilogy(history["iter"], history["loss"], color="tab:blue", lw=1.2, label="Training batch loss")
     ax.semilogy(history["validation_iter"], history["validation_total"], color="tab:red", lw=1.6,
                 label="Validation loss (selection criterion)")
@@ -493,8 +494,9 @@ def plot_price_and_error_slices(arrays: dict, mode: str, out_path: Path) -> None
     levels = arrays["time_to_maturity_levels"]
     shown = _shown_levels(levels)
     colours = plt.cm.viridis(np.linspace(0.05, 0.85, len(shown)))
-    fig, (ax_price, ax_error) = plt.subplots(1, 2, figsize=(11, 5.4))
-    fig.subplots_adjust(bottom=0.3, wspace=0.3)
+    fig, (ax_price, ax_error) = plt.subplots(1, 2, figsize=(13, 5.4))
+    # The right margin is reserved for the two legends placed outside the error panel.
+    fig.subplots_adjust(bottom=0.3, wspace=0.3, right=0.8)
     for colour, index in zip(colours, shown):
         s = arrays["s_grid"][index]
         label = rf"$\tau=10^{{{round(math.log10(levels[index]))}}}$"
@@ -519,8 +521,9 @@ def plot_price_and_error_slices(arrays: dict, mode: str, out_path: Path) -> None
 
 def plot_errors_by_level(summary: dict, mode: str, out_path: Path) -> None:
     rows = summary["price"]["per_level"]
-    fig, ax = plt.subplots(figsize=(10.5, 5.4))
-    fig.subplots_adjust(bottom=0.3)
+    fig, ax = plt.subplots(figsize=(11.5, 5.4))
+    # The right margin is reserved for the legend placed outside the axes.
+    fig.subplots_adjust(bottom=0.3, right=0.8)
     for region, colour, label in (("lower_corner_window", "tab:blue", "Lower corner window"),
                                   ("upper_corner_window", "tab:orange", "Upper corner window"),
                                   ("outside_corner_windows", "tab:green", "Outside both windows")):
