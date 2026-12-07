@@ -96,8 +96,9 @@ inside.
 ## 5. Reference and evaluation
 
 $V$ is the image series `dko_put` of the preparation document, truncated at $|n|\le8$. Levels:
-$\tau_k=10^{-6+k/2}$, $k=0,\dots,12$. The model is evaluated in the training dtype; $V$ in float64 at the
-prices and time to maturity seen by the model (rounded to the training dtype).
+$\tau_k=10^{-6+k/2}$, $k=0,\dots,12$. At the end of training the model is evaluated in the training dtype; $V$ in
+float64 at the prices and time to maturity seen by the model (rounded to the training dtype). `--reevaluate` repeats
+the evaluation of the restored state in another dtype (Section 7).
 
 **Price grid of level $k$.** 401 uniform points of $[B_d,B_u]$ (faces included), and at each barrier 50 points
 uniform in the similarity variable, $\xi_i\in(0,\xi_{\max}]$ with $\xi_{\max}=\min(5,\xi_i(m))$, $m=(B_d+B_u)/2$,
@@ -119,7 +120,18 @@ $$
 
 the integrals in $s$ by the trapezoidal rule on the sorted grid points of $R_k$.
 
-**Greeks.** $\Delta=\partial_s$ and $\Gamma=\partial_{ss}$ of $\Phi$ (automatic differentiation, training dtype) and
+**Relative error at $\tau=1$** ($t=0$). On the grid points of the level $\tau=1$ strictly inside the corridor (the
+first and last points, the faces as the model sees them, are excluded: there $V=0$ up to the rounding of the grid
+and of the image series),
+
+$$
+\max_s\frac{|\Phi-V|}{V},\qquad \Big(\int\Big(\frac{|\Phi-V|}{V}\Big)^2\,ds\Big)^{1/2},
+$$
+
+the integral by the trapezoidal rule. Recorded as `price.relative_error_at_tau_1` in `summary.yaml`; for a summary
+written before this metric existed, `--aggregate` computes it from the saved `evaluation.npz`.
+
+**Greeks.** $\Delta=\partial_s$ and $\Gamma=\partial_{ss}$ of $\Phi$ (automatic differentiation, evaluation dtype) and
 of $V$ (automatic differentiation of the torch backend of `dko_put`, float64), on the strips
 $[B_d,B_d+0.05]$ and $[B_u-0.05,B_u]$: per level, 101 uniform points and 50 points uniform in the
 similarity variable of the strip's barrier ($\xi_{\max}=\min(5,\xi(\text{far end of the strip}))$). Same norms,
@@ -139,6 +151,8 @@ with the strip as the region.
 | Autograd residual of $\Phi$ against central differences, $\tau\in\{10^{-3},10^{-2},0.1,0.5,0.9\}$ | ratio of the errors at steps $(2,1)\times10^{-5}$: $4.005$; error at the finer step $/\max\lvert\mathcal L^{BS}\Phi\rvert=4.9\times10^{-6}$ |
 | Collocation mixture, $2\times10^5$ points | $\overline w=1.00008$ (5 standard errors: $0.011$) |
 | Smoke test of the script, modes E and P | artefacts written; mode E: $\lvert\Phi\rvert=0$ on both faces at every level |
+| Smoke test, `--reevaluate` in float64 | `evaluation_float64/` written with the same metric keys; `evaluation.npz` of the run unchanged |
+| Relative error at $\tau=1$ on a synthetic level of 7 points | the two face points excluded; maximum and trapezoidal $L^2$ norm equal to the direct computation |
 
 ## 7. Script
 
@@ -147,6 +161,7 @@ python3 experiments/python_scripts/exp_barrier_option/double_knock_out_put.py --
 python3 experiments/python_scripts/exp_barrier_option/double_knock_out_put.py --mode P --seed 0 --num-threads 4
 python3 experiments/python_scripts/exp_barrier_option/double_knock_out_put.py --replot <run_dir>
 python3 experiments/python_scripts/exp_barrier_option/double_knock_out_put.py --aggregate <run_dir> ...
+python3 experiments/python_scripts/exp_barrier_option/double_knock_out_put.py --reevaluate <run_dir> ... --evaluation-dtype float64
 ```
 
 Adam (learning rate $0.01$, decay $0.85$ every 2000 iterations up to 10000, then every 5000), 50000 iterations
@@ -161,7 +176,12 @@ Run directory `data/double_knock_out_put/<timestamp>_mode<E|P>_iters<N>_seed<k>_
 `history.yaml`, `evaluation.npz` (grids, $\Phi$, $V$), `greeks.npz`, `summary.yaml`, `models/model_best.pt`,
 `models/model_last.pt`, `figures/`. `--replot` rebuilds the figures from `history.yaml`, `evaluation.npz` and
 `summary.yaml`; `--aggregate` writes `comparison_summary.yaml` and the figure of the errors by level of
-both modes from the `summary.yaml` files.
+both modes from the `summary.yaml` files; the tables and the figure state the evaluation dtype.
+
+`--reevaluate` loads `models/model_best.pt`, converts the weights to `--evaluation-dtype`, and evaluates $\Phi$, its
+Greeks and the grids in that dtype with the functions of Section 5 ($V$ stays in float64). It writes
+`<run_dir>/evaluation_<dtype>/` (`reevaluation.log`, `evaluation.npz`, `greeks.npz`, `summary.yaml` with the key
+`evaluation_dtype`) and does not modify the training artefacts. These folders can be passed to `--aggregate`.
 
 ## 8. Diagnostic: mode E without its network term
 
@@ -177,8 +197,11 @@ $(s, \tau)$ of the maximal absolute price error outside both corner windows.
 
 ```
 python3 experiments/python_scripts/exp_barrier_option/diagnostic_scripts/double_barrier_extension_without_network_against_mode_e_runs.py \
-    --run-dirs data/double_knock_out_put/<timestamp>_modeE_* --num-threads 4
+    --run-dirs data/double_knock_out_put/<timestamp>_modeE_* --num-threads 4 [--evaluation-dtype float64]
 ```
+
+With `--evaluation-dtype float64`, the run artefacts are read from `<run_dir>/evaluation_float64/` and the
+network term is computed against $\Phi_0$ in float64; the columns of $\Phi_0$ in both dtypes are always reported.
 
 Outputs in `data/double_barrier_extension_without_network_against_mode_e_runs/<timestamp>/`: `diagnostic.log`,
 `extension_without_network.npz`, `summary.yaml`, `table.md` (`--replot <out_dir>` rebuilds `table.md` from
