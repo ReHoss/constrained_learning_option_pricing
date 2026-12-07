@@ -65,6 +65,7 @@ to the nearest corner.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -457,3 +458,77 @@ class DoubleBarrierBoundaryPenaltySampling:
             "upper_face_t": (self.maturity - tau_upper_face).to(dtype),
             "upper_face_weights": weights_upper_face,
         }
+
+
+def double_barrier_boundary_constraint_violations(model: torch.nn.Module, contract: DoubleBarrierContract,
+                                                  smallest_distance: float = 1e-6, points_per_scale: int = 2001,
+                                                  corner_window: float = 0.1) -> dict:
+    r"""Sup-norm violations of the lid and face conditions of the double knock-out put on deterministic grids,
+    in the dtype of the model parameters (the two-barrier analogue of
+    :func:`learning_option_pricing.pricing.boundary_penalty.boundary_constraint_violations`).
+
+    Grids, as in the one-barrier function: each half of the lid, :math:`s = B_d + x` and :math:`s = B_u - x`, takes
+    the union of a geometric grid of the distance :math:`x` to its corner on :math:`[x_{\min}, (B_u-B_d)/2]` and a
+    uniform grid of :math:`(0, (B_u-B_d)/2]`; each face takes the same union for the time to maturity
+    :math:`\tau = T - t` on :math:`[x_{\min}, T]` and :math:`(0, T]`; :math:`x_{\min}` = ``smallest_distance``. The
+    corners (:math:`x = 0` or :math:`\tau = 0`), where the lid and face data disagree, are excluded. Points whose
+    value rounded to the model dtype equals a barrier (lid) or the maturity (faces) are excluded too, and counted.
+
+    Returns:
+        ``lid_max_abs_violation`` :math:`\max|\Phi(s,T)-(K-s)^+|`, ``lower_face_max_abs_violation``
+        :math:`\max|\Phi(B_d,t)|`, ``upper_face_max_abs_violation`` :math:`\max|\Phi(B_u,t)|`, each also restricted
+        to the points at distance (lid) or time to maturity (faces) larger than ``corner_window``
+        (``..._outside_corner``), the location of each maximum, the numbers of points and of excluded points.
+    """
+    def distances(length: float) -> torch.Tensor:
+        geometric = torch.logspace(math.log10(smallest_distance), math.log10(length), points_per_scale,
+                                   dtype=torch.float64)
+        uniform = torch.linspace(0.0, length, points_per_scale, dtype=torch.float64)[1:]
+        return torch.sort(torch.cat([geometric, uniform])).values
+
+    parameter = next(model.parameters())
+    dtype, device = parameter.dtype, parameter.device
+    half_width = 0.5 * contract.corridor_width
+    lid_distance = distances(half_width)
+    lid_s = torch.cat([contract.lower_barrier + lid_distance, contract.upper_barrier - lid_distance]).to(dtype)
+    lid_distance = torch.cat([lid_distance, lid_distance])
+    face_tau = distances(contract.maturity)
+    face_t = (contract.maturity - face_tau).to(dtype)
+    lower_barrier, upper_barrier, maturity = (torch.tensor(x, dtype=dtype) for x in
+                                              (contract.lower_barrier, contract.upper_barrier, contract.maturity))
+    lid_kept = (lid_s != lower_barrier) & (lid_s != upper_barrier)
+    face_kept = face_t != maturity
+    lid_s, lid_distance = lid_s[lid_kept], lid_distance[lid_kept]
+    face_t, face_tau = face_t[face_kept], face_tau[face_kept]
+    with torch.no_grad():
+        lid_values = model(torch.stack([lid_s, torch.full_like(lid_s, contract.maturity)], dim=1).to(device))
+        lower_values = model(torch.stack([torch.full_like(face_t, contract.lower_barrier), face_t], dim=1).to(device))
+        upper_values = model(torch.stack([torch.full_like(face_t, contract.upper_barrier), face_t], dim=1).to(device))
+    lid_s64 = lid_s.double()
+    lid_error = (lid_values.squeeze(-1).double().cpu() - torch.clamp(contract.strike - lid_s64, min=0.0)).abs()
+    lower_error = lower_values.squeeze(-1).double().cpu().abs()
+    upper_error = upper_values.squeeze(-1).double().cpu().abs()
+
+    def maximum(error: torch.Tensor, location: torch.Tensor, mask: torch.Tensor | None = None) -> tuple[float, float]:
+        if mask is not None:
+            error, location = error[mask], location[mask]
+        index = int(torch.argmax(error))
+        return float(error[index]), float(location[index])
+
+    record = {}
+    for name, error, location, distance, location_name in (
+            ("lid", lid_error, lid_s64, lid_distance, "price"),
+            ("lower_face", lower_error, face_tau, face_tau, "time_to_maturity"),
+            ("upper_face", upper_error, face_tau, face_tau, "time_to_maturity")):
+        value, where = maximum(error, location)
+        value_outside, where_outside = maximum(error, location, distance > corner_window)
+        record[f"{name}_max_abs_violation"] = value
+        record[f"{name}_max_abs_violation_{location_name}"] = where
+        record[f"{name}_max_abs_violation_outside_corner"] = value_outside
+        record[f"{name}_max_abs_violation_outside_corner_{location_name}"] = where_outside
+    record["boundary_violation_grid"] = {
+        "smallest_distance": smallest_distance, "points_per_scale": points_per_scale, "corner_window": corner_window,
+        "lid_points": int(lid_kept.sum()), "lid_points_excluded_by_rounding": int((~lid_kept).sum()),
+        "face_points": int(face_kept.sum()), "face_points_excluded_by_rounding": int((~face_kept).sum()),
+        "dtype": str(dtype)}
+    return record

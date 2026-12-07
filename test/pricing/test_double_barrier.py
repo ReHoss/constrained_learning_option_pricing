@@ -22,6 +22,7 @@ from learning_option_pricing.pricing.double_barrier import (
     DoubleBarrierContract,
     DoubleBarrierCornerEnrichedExtension,
     TwoCornerTriangleSampling,
+    double_barrier_boundary_constraint_violations,
     double_barrier_composite_distance,
 )
 from learning_option_pricing.pricing.double_barrier_reference import dko_put
@@ -194,6 +195,40 @@ def test_two_corner_mixture_support_and_unbiased_weights():
 
 
 # ---------------------------------------------------------------------------------------------------
+# Boundary-violation metric
+# ---------------------------------------------------------------------------------------------------
+
+def test_boundary_violations_vanish_for_the_hard_estimator():
+    violations = double_barrier_boundary_constraint_violations(_estimator(0), CONTRACT, corner_window=0.1)
+    for face in ("lid", "lower_face", "upper_face"):
+        assert violations[f"{face}_max_abs_violation"] == 0.0
+    assert violations["boundary_violation_grid"]["lid_points_excluded_by_rounding"] == 0
+
+
+class _ConstantModel(torch.nn.Module):
+    def __init__(self, value: float):
+        super().__init__()
+        self.value = torch.nn.Parameter(torch.tensor(value))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.value.expand(x.shape[0], 1)
+
+
+def test_boundary_violations_of_a_constant():
+    """Phi = 0: the lid violation is the payoff at the lid point closest to B_d, (K - B_d - 1e-6); outside the
+    corner window, at the first grid point at distance > 0.1 from B_d; the faces are not violated."""
+    violations = double_barrier_boundary_constraint_violations(_ConstantModel(0.0), CONTRACT, corner_window=0.1)
+    assert math.isclose(violations["lid_max_abs_violation"], CONTRACT.strike - CONTRACT.lower_barrier - 1e-6,
+                        rel_tol=1e-12)
+    assert math.isclose(violations["lid_max_abs_violation_price"], CONTRACT.lower_barrier + 1e-6, rel_tol=1e-12)
+    assert CONTRACT.strike - CONTRACT.lower_barrier - 0.1 - 1e-3 < violations["lid_max_abs_violation_outside_corner"] \
+        < CONTRACT.strike - CONTRACT.lower_barrier - 0.1
+    assert violations["lower_face_max_abs_violation"] == violations["upper_face_max_abs_violation"] == 0.0
+    violations = double_barrier_boundary_constraint_violations(_ConstantModel(0.25), CONTRACT)
+    assert violations["lower_face_max_abs_violation"] == violations["upper_face_max_abs_violation"] == 0.25
+
+
+# ---------------------------------------------------------------------------------------------------
 # Smoke test of the experiment script, modes E and P
 # ---------------------------------------------------------------------------------------------------
 
@@ -220,6 +255,11 @@ def test_experiment_script_smoke(mode, tmp_path):
         faces = [max(row["abs_value_on_lower_face"], row["abs_value_on_upper_face"])
                  for row in summary["price"]["per_level"]]
         assert max(faces) == 0.0
+    assert set(summary["boundary_violation"]) >= {"lid_max_abs_violation", "lower_face_max_abs_violation",
+                                                  "upper_face_max_abs_violation"}
+    if mode == "E":
+        assert max(summary["boundary_violation"][f"{face}_max_abs_violation"]
+                   for face in ("lower_face", "upper_face")) == 0.0
     relative = summary["price"]["relative_error_at_tau_1"]
     assert relative["number_of_points"] == np.load(run_dir / "evaluation.npz")["s_grid"].shape[1] - 2
     assert relative["smallest_reference_value"] > 0.0
@@ -237,6 +277,16 @@ def test_experiment_script_smoke(mode, tmp_path):
     assert set(reevaluated["greeks"]["pooled"]) == set(summary["greeks"]["pooled"])
     assert np.load(run_dir / "evaluation_float64" / "evaluation.npz")["learned"].dtype == np.float64
     assert (run_dir / "evaluation.npz").read_bytes() == evaluation_before
+    assert "lid_max_abs_violation" in reevaluated["boundary_violation"]
+    assert reevaluated["boundary_violation"]["boundary_violation_grid"]["dtype"] == "torch.float64"
+    # aggregation of the re-evaluation: one variant per mode (and per penalty weights in mode P)
+    command = [sys.executable, str(SCRIPT), "--aggregate", str(run_dir / "evaluation_float64"),
+               "--aggregate-out-dir", str(tmp_path / f"comparison_{mode}")]
+    completed = subprocess.run(command, capture_output=True, text=True, timeout=600)
+    assert completed.returncode == 0, completed.stderr[-4000:]
+    table = (tmp_path / f"comparison_{mode}" / "comparison_table.md").read_text()
+    assert ("Mode E, [min, max]" if mode == "E" else "Mode P, lambda = 1, [min, max]") in table
+    assert "| boundary | lid | max_abs_violation |" in table
     # float64 evaluation of float32 weights: the price differs from the float32 evaluation by float32 rounding only
     pooled_32 = summary["price"]["pooled"]["whole_corridor"]["max_abs_error"]
     pooled_64 = reevaluated["price"]["pooled"]["whole_corridor"]["max_abs_error"]
