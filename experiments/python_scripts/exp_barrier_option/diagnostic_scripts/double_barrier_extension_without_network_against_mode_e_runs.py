@@ -21,7 +21,10 @@ windows in each trained run.
    and, from the saved arrays of every run (``evaluation.npz``, ``greeks.npz``, same grids), the maximum
    over the same region of :math:`|\Phi_\theta-\Phi_0|`, :math:`|\partial_s\Phi_\theta-\partial_s\Phi_0|` and
    :math:`|\partial_{ss}\Phi_\theta-\partial_{ss}\Phi_0|`, i.e. of the network term :math:`d\Psi_\theta` and of
-   its first two price derivatives (float32 evaluations on both sides).
+   its first two price derivatives. With ``--evaluation-dtype float32`` (default) the run artefacts are those
+   written at the end of training (float32) and :math:`\Phi_0` is the float32 one; with ``float64`` they are the
+   re-evaluations ``<run_dir>/evaluation_float64/`` of ``double_knock_out_put.py --reevaluate`` (weights converted
+   to float64) and :math:`\Phi_0` is the float64 one. Both dtypes of :math:`\Phi_0` are reported in every case.
 
 2. For every trained run, the grid point :math:`(s,\tau)` where :math:`|e|` reaches its maximum over all
    levels outside both corner windows (from ``evaluation.npz``).
@@ -37,7 +40,7 @@ Outputs (``data/double_barrier_extension_without_network_against_mode_e_runs/<ti
 
 Usage:
     python3 experiments/python_scripts/exp_barrier_option/diagnostic_scripts/double_barrier_extension_without_network_against_mode_e_runs.py \
-        --run-dirs data/double_knock_out_put/20261207_000420_modeE_* --num-threads 4
+        --run-dirs data/double_knock_out_put/20261207_000420_modeE_* --num-threads 4 [--evaluation-dtype float64]
 """
 from __future__ import annotations
 
@@ -158,7 +161,8 @@ def interval(values: list[float]) -> list[float]:
 def write_table(summary: dict, path: Path) -> None:
     lines = ["Maximal absolute errors against dko_put. Phi_0 = E_d + E_u + h (Psi = 0); mode E: trained runs, "
              f"[min, max] over seeds {summary['seeds']}; last column: max of |Phi_theta - Phi_0| (price) or of the "
-             "difference of the Greek, i.e. the network term d Psi_theta and its price derivatives, float32.", "",
+             "difference of the Greek, i.e. the network term d Psi_theta and its price derivatives. Evaluation dtype "
+             f"of the runs and of Phi_0 in the last two columns: {summary.get('evaluation_dtype', 'float32')}.", "",
              "| tau | Quantity | Phi_0, float32 | Phi_0, float64 | Mode E, [min, max] | Network term, [min, max] |",
              "|---|---|---|---|---|---|"]
     for row in summary["comparison"]:
@@ -179,6 +183,8 @@ def main() -> None:
     parser.add_argument("--levels", nargs="+", type=float, default=list(DEFAULT_LEVELS),
                         help="Time-to-maturity levels of the comparison (evaluation levels of the runs).")
     parser.add_argument("--num-threads", type=int, default=4, help="torch.set_num_threads.")
+    parser.add_argument("--evaluation-dtype", choices=("float32", "float64"), default="float32",
+                        help="float32: the run artefacts of the end of training; float64: <run_dir>/evaluation_float64/.")
     parser.add_argument("--out-dir", default=None, help="Output directory (default: data/<script stem>/<timestamp>).")
     parser.add_argument("--replot", default=None, help="Rebuild table.md of this output directory from summary.yaml.")
     args = parser.parse_args()
@@ -235,15 +241,19 @@ def main() -> None:
 
     runs = []
     for run_dir in run_dirs:
-        with open(run_dir / "summary.yaml") as handle:
+        artefact_dir = run_dir if args.evaluation_dtype == "float32" else run_dir / f"evaluation_{args.evaluation_dtype}"
+        with open(artefact_dir / "summary.yaml") as handle:
             summary = yaml.safe_load(handle)
-        runs.append({"run_dir": str(run_dir), "seed": summary["seed"], "summary": summary,
-                     "evaluation": dict(np.load(run_dir / "evaluation.npz")),
-                     "greeks": dict(np.load(run_dir / "greeks.npz"))})
-        logger.info(f"loaded {run_dir} (seed {summary['seed']})")
+        if summary.get("evaluation_dtype", configuration["dtype"]) != args.evaluation_dtype:
+            raise ValueError(f"{artefact_dir} was evaluated in {summary.get('evaluation_dtype')}, "
+                             f"not {args.evaluation_dtype}.")
+        runs.append({"run_dir": str(artefact_dir), "seed": summary["seed"], "summary": summary,
+                     "evaluation": dict(np.load(artefact_dir / "evaluation.npz")),
+                     "greeks": dict(np.load(artefact_dir / "greeks.npz"))})
+        logger.info(f"loaded {artefact_dir} (seed {summary['seed']})")
 
-    base32 = base["float32"]
-    masks = corner_window_masks(base32["evaluation"]["arrays"], contract, configuration["corner_window"])
+    base_in_evaluation_dtype = base[args.evaluation_dtype]  # Phi_0 in the evaluation dtype of the run artefacts
+    masks = corner_window_masks(base_in_evaluation_dtype["evaluation"]["arrays"], contract, configuration["corner_window"])
     comparison = []
     for level in args.levels:
         index = level_index(level)
@@ -253,7 +263,7 @@ def main() -> None:
                       for d in ("float32", "float64")]
             mode_e = [float(run["summary"][quantity]["per_level"][index][region]["max_abs_error"]) for run in runs]
             network = [network_term_maximum(quantity, region, index, run["evaluation"], run["greeks"],
-                                            base32["evaluation"]["arrays"], base32["greeks"]["arrays"], masks)
+                                            base_in_evaluation_dtype["evaluation"]["arrays"], base_in_evaluation_dtype["greeks"]["arrays"], masks)
                        for run in runs]
             row = {"time_to_maturity": float(experiment.EVALUATION_TIME_TO_MATURITY_LEVELS[index]), "label": label,
                    "quantity": quantity, "region": region, "extension_float32": values[0],
@@ -282,6 +292,7 @@ def main() -> None:
                     f"tau={row['time_to_maturity']:.3g} (e={row['error']:.3e}, V={row['reference']:.6f})")
 
     summary = {"run_dirs": [run["run_dir"] for run in runs], "seeds": [run["seed"] for run in runs],
+               "evaluation_dtype": args.evaluation_dtype,
                "configuration": configuration, "levels": [float(x) for x in args.levels],
                "comparison": comparison, "outside_windows_maximum": outside}
     with open(out_dir / "summary.yaml", "w") as handle:
