@@ -1,0 +1,13 @@
+# Test case 1 (one-dimensional down-and-out put pilot), penalty baseline P: sweep of the penalty weight lambda, the
+# same value for the lid and the barrier face (lambda_T = lambda_B), lambda in {0.1, 1, 10, 100, 1000}, seed 0 only;
+# every other option identical to the P runs of joblist_50k_penalty_and_smoothing_corner_sampling_farfield.txt
+# (2026-10-20): Black-Scholes payoff, far-field Dirichlet condition, 50000 iterations, corner sampling, restored
+# state chosen on the validation set, model snapshot every 1000 iterations, float32, 4 threads per run.
+# lambda = 1 repeats the seed-0 P run of that list with the current code (reproducibility check).
+# Selection criterion fixed before the runs: relative L2 error against the closed form, evaluated in float64.
+# Launched on republique, 4 jobs x 4 threads (the fifth starts when one ends).
+--corner-treatment penalty --black-scholes-payoff --far-field-dirichlet --iters 50000 --corner-sampling --best-state-selection validation --save-model-snapshot-every 1000 --seed 0 --penalty-terminal-weight 0.1 --penalty-barrier-weight 0.1
+--corner-treatment penalty --black-scholes-payoff --far-field-dirichlet --iters 50000 --corner-sampling --best-state-selection validation --save-model-snapshot-every 1000 --seed 0 --penalty-terminal-weight 1 --penalty-barrier-weight 1
+--corner-treatment penalty --black-scholes-payoff --far-field-dirichlet --iters 50000 --corner-sampling --best-state-selection validation --save-model-snapshot-every 1000 --seed 0 --penalty-terminal-weight 10 --penalty-barrier-weight 10
+--corner-treatment penalty --black-scholes-payoff --far-field-dirichlet --iters 50000 --corner-sampling --best-state-selection validation --save-model-snapshot-every 1000 --seed 0 --penalty-terminal-weight 100 --penalty-barrier-weight 100
+--corner-treatment penalty --black-scholes-payoff --far-field-dirichlet --iters 50000 --corner-sampling --best-state-selection validation --save-model-snapshot-every 1000 --seed 0 --penalty-terminal-weight 1000 --penalty-barrier-weight 1000

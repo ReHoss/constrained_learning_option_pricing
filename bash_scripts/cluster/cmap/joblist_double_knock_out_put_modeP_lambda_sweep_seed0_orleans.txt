@@ -1,0 +1,12 @@
+# Test case 2 (double knock-out put), penalty baseline P: sweep of the penalty weight lambda, the same value for
+# the lid and both faces (lambda_T = lambda_d = lambda_u), lambda in {0.1, 1, 10, 100, 1000}, master seed 0 only;
+# every other option at the defaults of the runs of 2026-12-07 (joblist_double_knock_out_put_modeP_republique.txt):
+# 50000 iterations, n_f = 4096, 1024 boundary points per face, float32, 4 threads per run. lambda = 1 repeats the
+# seed-0 run of that list (reproducibility check, orleans and republique are bit-identical in float32).
+# Selection criterion fixed before the runs: relative L2 error over the whole corridor against dko_put,
+# evaluated in float64 (--reevaluate --evaluation-dtype float64). Launched on orleans, 5 jobs x 4 threads.
+--mode P --seed 0 --iters 50000 --penalty-terminal-weight 0.1 --penalty-lower-face-weight 0.1 --penalty-upper-face-weight 0.1
+--mode P --seed 0 --iters 50000 --penalty-terminal-weight 1 --penalty-lower-face-weight 1 --penalty-upper-face-weight 1
+--mode P --seed 0 --iters 50000 --penalty-terminal-weight 10 --penalty-lower-face-weight 10 --penalty-upper-face-weight 10
+--mode P --seed 0 --iters 50000 --penalty-terminal-weight 100 --penalty-lower-face-weight 100 --penalty-upper-face-weight 100
+--mode P --seed 0 --iters 50000 --penalty-terminal-weight 1000 --penalty-lower-face-weight 1000 --penalty-upper-face-weight 1000
