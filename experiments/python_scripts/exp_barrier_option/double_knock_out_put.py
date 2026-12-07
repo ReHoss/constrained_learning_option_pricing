@@ -78,6 +78,7 @@ from learning_option_pricing.pricing.double_barrier import (  # noqa: E402
     DoubleBarrierContract,
     DoubleBarrierCornerEnrichedExtension,
     TwoCornerTriangleSampling,
+    double_barrier_boundary_constraint_violations,
     double_barrier_composite_distance,
 )
 from learning_option_pricing.pricing.double_barrier_reference import (
@@ -113,6 +114,8 @@ DEFAULT_VALIDATION_SET_SIZE = 65_536
 DEFAULT_BOUNDARY_VALIDATION_POINTS_PER_FACE = 8192
 VALIDATION_CHUNK_SIZE = 8192
 REFERENCE_NUMBER_OF_IMAGES = 8
+#: Smallest distance to a corner of the boundary-violation grids (the lower end of the penalty sampling laws).
+BOUNDARY_VIOLATION_SMALLEST_DISTANCE = 1e-6
 EVALUATION_PRICE_POINTS = 401
 EVALUATION_TIME_TO_MATURITY_LEVELS = tuple(10.0 ** (-6.0 + k / 2.0) for k in range(13))
 MODES = ("E", "P")
@@ -665,6 +668,9 @@ def reevaluate_run(run_dir: Path, evaluation_dtype_name: str) -> Path:
                     f"to {parameter_dtypes}; evaluation dtype {torch.get_default_dtype()}")
         evaluation = evaluate_against_reference(model, contract, hyperparameters["corner_window"])
         greeks = evaluate_greeks_near_barriers(model, contract)
+        boundary = double_barrier_boundary_constraint_violations(
+            model, contract, smallest_distance=BOUNDARY_VIOLATION_SMALLEST_DISTANCE,
+            corner_window=hyperparameters["corner_window"])
     finally:
         torch.set_default_dtype(previous_dtype)
     np.savez(out_dir / "evaluation.npz", **evaluation["arrays"])
@@ -674,19 +680,56 @@ def reevaluate_run(run_dir: Path, evaluation_dtype_name: str) -> Path:
                "best_validation_loss": training_summary["best_validation_loss"],
                "best_iteration": training_summary["best_iteration"], "evaluation_dtype": evaluation_dtype_name,
                "training_dtype": hyperparameters["dtype"], "evaluated_state": "models/model_best.pt",
+               "penalty_weights": penalty_weights_of_run(metadata),
                "evaluation_grid": training_summary["evaluation_grid"],
-               "price": evaluation["metrics"], "greeks": greeks["metrics"]}
+               "price": evaluation["metrics"], "greeks": greeks["metrics"], "boundary_violation": boundary}
     with open(out_dir / "summary.yaml", "w") as handle:
         yaml.safe_dump(summary, handle, sort_keys=False)
     for region, values in evaluation["metrics"]["pooled"].items():
         logger.info(f"  price, {region}: {values}")
     logger.info(f"  price, relative error at tau=1: {evaluation['metrics']['relative_error_at_tau_1']}")
+    logger.info(f"  boundary violation: {boundary}")
     for region, values in greeks["metrics"]["pooled"].items():
         logger.info(f"  greeks, {region}: {values}")
     logger.info(f"written: {out_dir}")
     logger.removeHandler(handler)
     handler.close()
     return out_dir
+
+
+def penalty_weights_of_run(metadata: dict) -> dict | None:
+    """(lambda_T, lambda_d, lambda_u) of a mode-P run from its metadata; None in mode E."""
+    if metadata["mode"] != "P":
+        return None
+    hyperparameters = metadata["hyperparameters"]
+    return {"terminal": float(hyperparameters["penalty_terminal_weight"]),
+            "lower_face": float(hyperparameters["penalty_lower_face_weight"]),
+            "upper_face": float(hyperparameters["penalty_upper_face_weight"])}
+
+
+def _run_metadata(run_dir: Path) -> dict | None:
+    """metadata.yaml of a run directory, or of its parent for a re-evaluation folder."""
+    for directory in (run_dir, run_dir.parent):
+        if (directory / "metadata.yaml").exists():
+            with open(directory / "metadata.yaml") as handle:
+                return yaml.safe_load(handle)
+    return None
+
+
+def variant_label(summary: dict, run_dir: Path) -> tuple[tuple, str]:
+    """Sort key and label of the variant of a run: 'Mode E', or 'Mode P' with its penalty weights."""
+    if summary["mode"] == "E":
+        return (0,), "Mode E"
+    weights = summary.get("penalty_weights")
+    if weights is None:
+        metadata = _run_metadata(run_dir)
+        weights = penalty_weights_of_run(metadata) if metadata is not None else None
+    if weights is None:
+        return (1,), "Mode P"
+    values = (weights["terminal"], weights["lower_face"], weights["upper_face"])
+    if len(set(values)) == 1:
+        return (1, values), f"Mode P, lambda = {values[0]:g}"
+    return (1, values), f"Mode P, (lambda_T, lambda_d, lambda_u) = ({values[0]:g}, {values[1]:g}, {values[2]:g})"
 
 
 def _evaluation_dtype(summary: dict, run_dir: Path) -> str:
@@ -723,11 +766,14 @@ def aggregate_runs(run_dirs: list[Path], out_dir: Path | None) -> None:
         summary["run_dir"] = str(run_dir)
         summary["evaluation_dtype"] = _evaluation_dtype(summary, run_dir)
         summary["price"]["relative_error_at_tau_1"] = _relative_error_at_tau_1(summary, run_dir)
+        summary["variant_sort_key"], summary["variant"] = variant_label(summary, run_dir)
         summaries.append(summary)
     out_dir = out_dir or (script_data_dir(__file__) / f"comparison_{datetime.now().astimezone().strftime('%Y%m%d_%H%M%S')}")
     (out_dir / "figures").mkdir(parents=True, exist_ok=True)
-    modes = sorted({s["mode"] for s in summaries})
-    by_mode = {mode: sorted((s for s in summaries if s["mode"] == mode), key=lambda s: s["seed"]) for mode in modes}
+    # One group per variant (mode E; mode P per penalty weights), the seeds of a variant pooled into [min, max].
+    sort_keys = {s["variant"]: s["variant_sort_key"] for s in summaries}
+    modes = sorted(sort_keys, key=lambda label: sort_keys[label])
+    by_mode = {mode: sorted((s for s in summaries if s["variant"] == mode), key=lambda s: s["seed"]) for mode in modes}
     pooled_rows, level_rows = {}, {}
     for mode, runs in by_mode.items():
         for family in ("price", "greeks"):
@@ -739,6 +785,16 @@ def aggregate_runs(run_dirs: list[Path], out_dir: Path | None) -> None:
             key = ("price", "relative_error_at_tau_1", metric)
             pooled_rows.setdefault(key, {})[mode] = _interval(
                 [r["price"]["relative_error_at_tau_1"][metric] for r in runs])
+        level_of_tau_1 = [index for index, row in enumerate(runs[0]["price"]["per_level"])
+                          if math.isclose(row["time_to_maturity"], RELATIVE_ERROR_TIME_TO_MATURITY, rel_tol=1e-9)][0]
+        pooled_rows.setdefault(("price", "whole_corridor_at_tau_1", "relative_l2_error"), {})[mode] = _interval(
+            [r["price"]["per_level"][level_of_tau_1]["whole_corridor"]["relative_l2_error"] for r in runs])
+        if all("boundary_violation" in r for r in runs):
+            for face in ("lid", "lower_face", "upper_face"):
+                for suffix in ("", "_outside_corner"):
+                    key = ("boundary", face, f"max_abs_violation{suffix}")
+                    pooled_rows.setdefault(key, {})[mode] = _interval(
+                        [r["boundary_violation"][f"{face}_max_abs_violation{suffix}"] for r in runs])
             for level_index, row in enumerate(runs[0][family]["per_level"]):
                 for region, values in row.items():
                     is_region = values is None or isinstance(values, dict)
@@ -749,7 +805,7 @@ def aggregate_runs(run_dirs: list[Path], out_dir: Path | None) -> None:
                         [r[family]["per_level"][level_index][region]["max_abs_error"]
                          if r[family]["per_level"][level_index][region] is not None else None for r in runs])
     evaluation_dtypes = sorted({s["evaluation_dtype"] for s in summaries})
-    record = {"evaluation_dtypes": evaluation_dtypes,
+    record = {"evaluation_dtypes": evaluation_dtypes, "variants": modes,
               "runs": {mode: [{"seed": r["seed"], "run_dir": r["run_dir"], "best_iteration": r["best_iteration"],
                                "best_validation_loss": r["best_validation_loss"],
                                "evaluation_dtype": r["evaluation_dtype"],
@@ -764,16 +820,21 @@ def aggregate_runs(run_dirs: list[Path], out_dir: Path | None) -> None:
     def cell(value: list | None) -> str:
         return "-" if value is None or value[0] is None else f"[{value[0]:.3e}, {value[1]:.3e}]"
     header = "| Quantity | Region | Metric | " + " | ".join(
-        f"Mode {m}, [min, max] over seeds {[r['seed'] for r in by_mode[m]]}" for m in modes) + " |"
+        f"{m}, [min, max] over seeds {[r['seed'] for r in by_mode[m]]}" for m in modes) + " |"
     dtype_line = f"Evaluation dtype of Phi and of its derivatives: {', '.join(evaluation_dtypes)}; reference in float64."
-    relative_line = ("relative_error_at_tau_1: |Phi - V| / V on the level tau = 1 (t = 0), on the grid points where "
-                     "V > 0 (faces excluded); maximum, and L2 norm (integral of (|Phi - V| / V)^2 ds)^(1/2) by the "
-                     "trapezoidal rule.")
-    lines = [dtype_line, "", relative_line, "", header, "|---|---|---|" + "---|" * len(modes)]
+    relative_line = ("relative_error_at_tau_1: |Phi - V| / V on the level tau = 1 (t = 0), on the grid points strictly "
+                     "inside the corridor (the two face points excluded); maximum, and L2 norm (integral of "
+                     "(|Phi - V| / V)^2 ds)^(1/2) by the trapezoidal rule. whole_corridor_at_tau_1: "
+                     "||Phi - V||_L2 / ||V||_L2 on the level tau = 1 (trapezoidal rule, same grid).")
+    boundary_line = ("boundary: max |Phi(s,T) - (K-s)^+| on the lid, max |Phi(B_i,t)| on the faces, on the union of a "
+                     f"geometric grid of the distance to the corner on [{BOUNDARY_VIOLATION_SMALLEST_DISTANCE:g}, .] and "
+                     "a uniform grid (2001 points each), corners excluded; '_outside_corner': distance (lid) or time "
+                     "to maturity (faces) larger than the corner window.")
+    lines = [dtype_line, "", relative_line, "", boundary_line, "", header, "|---|---|---|" + "---|" * len(modes)]
     lines += [f"| {k[0]} | {k[1]} | {k[2]} | " + " | ".join(cell(v.get(m)) for m in modes) + " |"
               for k, v in pooled_rows.items()]
     (out_dir / "comparison_table.md").write_text("\n".join(lines) + "\n")
-    header = "| Quantity | Region | tau | " + " | ".join(f"Mode {m}, max abs error [min, max]" for m in modes) + " |"
+    header = "| Quantity | Region | tau | " + " | ".join(f"{m}, max abs error [min, max]" for m in modes) + " |"
     lines = [dtype_line, "", header, "|---|---|---|" + "---|" * len(modes)]
     lines += [f"| {k[0]} | {k[1]} | {k[2]:.3g} | " + " | ".join(cell(v.get(m)) for m in modes) + " |"
               for k, v in sorted(level_rows.items(), key=lambda item: (item[0][0], item[0][1], item[0][2]))]
@@ -786,7 +847,12 @@ def aggregate_runs(run_dirs: list[Path], out_dir: Path | None) -> None:
                ("greeks", "lower_strip_gamma", "Gamma, lower strip"), ("greeks", "upper_strip_gamma", "Gamma, upper strip"))
     fig, axes = plt.subplots(2, 4, figsize=(18, 9.5))
     fig.subplots_adjust(bottom=0.25, hspace=0.35, wspace=0.3)
-    colours = {"E": "tab:blue", "P": "tab:red"}
+    penalty_variants = [m for m in modes if m.startswith("Mode P")]
+    colours = {"Mode E": "tab:blue"}
+    if len(penalty_variants) == 1:
+        colours[penalty_variants[0]] = "tab:red"
+    else:  # a sweep of the penalty weight: sequential palette along the sweep axis
+        colours.update(zip(penalty_variants, plt.cm.viridis(np.linspace(0.0, 0.9, len(penalty_variants)))))
     for ax, (family, region, title) in zip(axes.ravel(), regions):
         for mode in modes:
             keys = sorted(k for k in level_rows if k[0] == family and k[1] == region)
@@ -795,7 +861,7 @@ def aggregate_runs(run_dirs: list[Path], out_dir: Path | None) -> None:
                 continue
             levels = [p[0] for p in pairs]
             ax.fill_between(levels, [p[1][0] for p in pairs], [p[1][1] for p in pairs], color=colours.get(mode, "k"),
-                            alpha=0.3, label=f"Mode {mode}, [min, max] over {len(by_mode[mode])} seed(s)")
+                            alpha=0.3, label=f"{mode}, [min, max] over {len(by_mode[mode])} seed(s)")
             ax.loglog(levels, [p[1][1] for p in pairs], color=colours.get(mode, "k"), lw=1.0)
             ax.loglog(levels, [p[1][0] for p in pairs], color=colours.get(mode, "k"), lw=1.0)
         ax.set_title(title)
@@ -1134,6 +1200,9 @@ def main() -> None:
     np.savez(out_dir / "evaluation.npz", **evaluation["arrays"])
     greeks = evaluate_greeks_near_barriers(model, contract)
     np.savez(out_dir / "greeks.npz", **greeks["arrays"])
+    boundary = double_barrier_boundary_constraint_violations(
+        model, contract, smallest_distance=BOUNDARY_VIOLATION_SMALLEST_DISTANCE, corner_window=args.corner_window)
+    logger.info(f"  boundary violation of the restored state: {boundary}")
     for family, metrics in (("price", evaluation["metrics"]), ("greeks", greeks["metrics"])):
         for region, values in metrics["pooled"].items():
             logger.info(f"  {family}, {region}, pooled over the levels: {values}")
@@ -1152,7 +1221,8 @@ def main() -> None:
                                                    f"{GREEK_STRIP_POINTS} uniform points and "
                                                    f"{SIMILARITY_POINTS_PER_BARRIER} in the similarity variable",
                                    "corner_window": args.corner_window},
-               "price": evaluation["metrics"], "greeks": greeks["metrics"]}
+               "penalty_weights": penalty_weights if args.mode == "P" else None,
+               "price": evaluation["metrics"], "greeks": greeks["metrics"], "boundary_violation": boundary}
     with open(out_dir / "summary.yaml", "w") as handle:
         yaml.safe_dump(summary, handle, sort_keys=False)
     with open(out_dir / "history.yaml", "w") as handle:
