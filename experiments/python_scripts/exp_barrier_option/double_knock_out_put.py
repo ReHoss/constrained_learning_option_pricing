@@ -125,6 +125,8 @@ SIMILARITY_POINTS_PER_BARRIER = 50
 SIMILARITY_VARIABLE_MAX = 5.0
 #: Levels drawn in the per-run figures.
 LEVELS_SHOWN_IN_FIGURES = (1e-6, 1e-4, 1e-2, 1.0)
+#: Level of the pointwise relative price error |Phi - V| / V (tau = T, i.e. t = 0 for T = 1).
+RELATIVE_ERROR_TIME_TO_MATURITY = 1.0
 
 DEVICE = torch.device("cpu")
 
@@ -370,7 +372,40 @@ def price_error_metrics(arrays: dict, contract: DoubleBarrierContract, corner_wi
         row["time_to_maturity_effective"] = float(arrays["time_to_maturity_effective"][level])
         row["abs_value_on_lower_face"] = float(abs(arrays["learned"][level, 0]))
         row["abs_value_on_upper_face"] = float(abs(arrays["learned"][level, -1]))
+    metrics["relative_error_at_tau_1"] = relative_error_at_level(arrays, RELATIVE_ERROR_TIME_TO_MATURITY)
     return metrics
+
+
+def relative_error_at_level(arrays: dict, time_to_maturity: float) -> dict:
+    r"""Pointwise relative price error :math:`|\Phi-V|/V` on the level :math:`\tau` = ``time_to_maturity`` of the
+    saved evaluation arrays, over the grid points strictly inside the corridor: the first and the last point of the
+    level, the faces :math:`s=B_d` and :math:`s=B_u` as the model sees them (in float32, float32(0.6) = 0.60000002),
+    are excluded, since :math:`V=0` there up to the rounding of the grid and of the image series (measured at tau = 1: residual
+    :math:`V` between :math:`1.3\times10^{-95}` and :math:`6.5\times10^{-9}` at the face points, which makes the ratio
+    meaningless). Its
+    maximum, and its :math:`L^2` norm :math:`(\int(|\Phi-V|/V)^2\,ds)^{1/2}` by the trapezoidal rule on those points
+    (the same grid as the other price metrics)."""
+    levels = np.asarray(arrays["time_to_maturity_levels"])
+    matches = np.flatnonzero(np.isclose(levels, time_to_maturity, rtol=1e-9, atol=0.0))
+    if matches.size != 1:
+        raise ValueError(f"level {time_to_maturity:g} is not one of the evaluation levels {levels}.")
+    level = int(matches[0])
+    s, learned, reference = arrays["s_grid"][level], arrays["learned"][level], arrays["reference"][level]
+    if not np.all(np.diff(s) >= 0):  # repeated points (zero trapezoid width) can occur in the merged grid
+        raise ValueError("the price grid of the level is not sorted.")
+    if not (s[0] < s[1] and s[-2] < s[-1]):
+        raise ValueError("the face point of the grid is repeated: excluding the first and last point is not enough.")
+    positive = np.zeros(s.size, dtype=bool)
+    positive[1:-1] = True  # the two face points of the grid are excluded
+    if np.any(reference[positive] <= 0.0):
+        raise ValueError("V <= 0 at a grid point strictly inside the corridor.")
+    relative = np.abs(learned[positive] - reference[positive]) / reference[positive]
+    at_maximum = int(np.argmax(relative))
+    return {"time_to_maturity": float(levels[level]), "number_of_points": int(positive.sum()),
+            "max_relative_error": float(relative[at_maximum]),
+            "price_at_max_relative_error": float(s[positive][at_maximum]),
+            "l2_relative_error": float(math.sqrt(np.trapezoid(relative ** 2, s[positive]))),
+            "smallest_reference_value": float(reference[positive].min())}
 
 
 def reference_price_and_greeks(s: np.ndarray, time_to_maturity: float, contract: DoubleBarrierContract
@@ -538,7 +573,7 @@ def plot_errors_by_level(summary: dict, mode: str, out_path: Path) -> None:
 
 
 FORMULA_TEXT_GREEKS = (
-    r"Greeks: $\Delta=\partial_s$, $\Gamma=\partial_{ss}$ of $\Phi$ (automatic differentiation, training dtype) and of $V$ "
+    r"Greeks: $\Delta=\partial_s$, $\Gamma=\partial_{ss}$ of $\Phi$ (automatic differentiation, evaluation dtype) and of $V$ "
     r"(automatic differentiation of the image series, float64), on $[B_d,B_d+0.05]$ and $[B_u-0.05,B_u]$"
 )
 
@@ -584,6 +619,95 @@ def replot_run(run_dir: Path) -> None:
     logger.info(f"figures rebuilt from the saved artefacts in {figures}")
 
 
+def reevaluate_run(run_dir: Path, evaluation_dtype_name: str) -> Path:
+    r"""Evaluate the restored state ``models/model_best.pt`` of a finished run again, in ``evaluation_dtype_name``:
+    the network weights are converted to that dtype, and :math:`\Phi`, its Greeks (automatic differentiation) and
+    the grids are computed in it, with the same grids, strips, corner windows and metrics as at the end of training
+    (:func:`evaluate_against_reference`, :func:`evaluate_greeks_near_barriers`). The reference stays in float64.
+
+    Writes ``<run_dir>/evaluation_<dtype>/``: ``reevaluation.log``, ``evaluation.npz``, ``greeks.npz`` and a
+    ``summary.yaml`` with the keys read by :func:`aggregate_runs` (mode, seed, best iteration and validation loss of
+    the run, ``evaluation_dtype``, price and Greek metrics). The training artefacts of the run are not modified.
+    """
+    dtypes = {"float32": torch.float32, "float64": torch.float64}
+    if evaluation_dtype_name not in dtypes:
+        raise ValueError(f"evaluation dtype must be one of {tuple(dtypes)}; got {evaluation_dtype_name!r}.")
+    with open(run_dir / "metadata.yaml") as handle:
+        metadata = yaml.safe_load(handle)
+    with open(run_dir / "summary.yaml") as handle:
+        training_summary = yaml.safe_load(handle)
+    hyperparameters = metadata["hyperparameters"]
+    contract_values = metadata["contract"]
+    contract = DoubleBarrierContract(contract_values["K"], contract_values["lower_barrier"],
+                                     contract_values["upper_barrier"], contract_values["r"], contract_values["sigma"],
+                                     contract_values["T"])
+    out_dir = run_dir / f"evaluation_{evaluation_dtype_name}"
+    out_dir.mkdir(exist_ok=True)
+    handler = logging.FileHandler(out_dir / "reevaluation.log", mode="w")
+    handler.setFormatter(logging.Formatter("%(asctime)s  %(message)s", datefmt="%H:%M:%S"))
+    logger.addHandler(handler)
+    previous_dtype = torch.get_default_dtype()
+    try:
+        logger.info(f"command: {' '.join(sys.argv)}")
+        logger.info(f"host {socket.gethostname()}, python {sys.version.split()[0]}, torch {torch.__version__}, "
+                    f"numpy {np.__version__}, CUDA available {torch.cuda.is_available()} (not used, CPU only), "
+                    f"threads {torch.get_num_threads()}")
+        logger.info(f"run {run_dir}: mode {metadata['mode']}, seed {metadata['seed']}, training dtype "
+                    f"{hyperparameters['dtype']}, restored state of iteration {training_summary['best_iteration']}")
+        torch.set_default_dtype(dtypes[evaluation_dtype_name])
+        model = build_model(metadata["mode"], contract, hyperparameters["delta0"], hyperparameters["delta1_resolved"],
+                            metadata["derived_seeds"]["model_initialisation"])
+        state = torch.load(run_dir / "models" / "model_best.pt", map_location="cpu", weights_only=True)
+        model.load_state_dict(state)
+        model.to(dtypes[evaluation_dtype_name])
+        parameter_dtypes = sorted({str(parameter.dtype) for parameter in model.parameters()})
+        logger.info(f"weights of models/model_best.pt converted from {sorted({str(v.dtype) for v in state.values()})} "
+                    f"to {parameter_dtypes}; evaluation dtype {torch.get_default_dtype()}")
+        evaluation = evaluate_against_reference(model, contract, hyperparameters["corner_window"])
+        greeks = evaluate_greeks_near_barriers(model, contract)
+    finally:
+        torch.set_default_dtype(previous_dtype)
+    np.savez(out_dir / "evaluation.npz", **evaluation["arrays"])
+    np.savez(out_dir / "greeks.npz", **greeks["arrays"])
+    summary = {"mode": training_summary["mode"], "seed": training_summary["seed"],
+               "iterations": training_summary["iterations"],
+               "best_validation_loss": training_summary["best_validation_loss"],
+               "best_iteration": training_summary["best_iteration"], "evaluation_dtype": evaluation_dtype_name,
+               "training_dtype": hyperparameters["dtype"], "evaluated_state": "models/model_best.pt",
+               "evaluation_grid": training_summary["evaluation_grid"],
+               "price": evaluation["metrics"], "greeks": greeks["metrics"]}
+    with open(out_dir / "summary.yaml", "w") as handle:
+        yaml.safe_dump(summary, handle, sort_keys=False)
+    for region, values in evaluation["metrics"]["pooled"].items():
+        logger.info(f"  price, {region}: {values}")
+    logger.info(f"  price, relative error at tau=1: {evaluation['metrics']['relative_error_at_tau_1']}")
+    for region, values in greeks["metrics"]["pooled"].items():
+        logger.info(f"  greeks, {region}: {values}")
+    logger.info(f"written: {out_dir}")
+    logger.removeHandler(handler)
+    handler.close()
+    return out_dir
+
+
+def _evaluation_dtype(summary: dict, run_dir: Path) -> str:
+    """Dtype of Phi in the evaluation of a summary: its ``evaluation_dtype`` key, else the training dtype of the run."""
+    if "evaluation_dtype" in summary:
+        return summary["evaluation_dtype"]
+    metadata_path = run_dir / "metadata.yaml"
+    if metadata_path.exists():
+        with open(metadata_path) as handle:
+            return yaml.safe_load(handle)["hyperparameters"]["dtype"]
+    return "unknown"
+
+
+def _relative_error_at_tau_1(summary: dict, run_dir: Path) -> dict:
+    """The relative-error metric of a summary, or, for a summary written before it existed, the same metric computed
+    from the saved ``evaluation.npz`` of the run (no recomputation of the model)."""
+    if "relative_error_at_tau_1" in summary["price"]:
+        return summary["price"]["relative_error_at_tau_1"]
+    return relative_error_at_level(dict(np.load(run_dir / "evaluation.npz")), RELATIVE_ERROR_TIME_TO_MATURITY)
+
+
 def _interval(values: list) -> list:
     finite = [v for v in values if v is not None]
     return [min(finite), max(finite)] if finite else [None, None]
@@ -597,6 +721,8 @@ def aggregate_runs(run_dirs: list[Path], out_dir: Path | None) -> None:
         with open(run_dir / "summary.yaml") as handle:
             summary = yaml.safe_load(handle)
         summary["run_dir"] = str(run_dir)
+        summary["evaluation_dtype"] = _evaluation_dtype(summary, run_dir)
+        summary["price"]["relative_error_at_tau_1"] = _relative_error_at_tau_1(summary, run_dir)
         summaries.append(summary)
     out_dir = out_dir or (script_data_dir(__file__) / f"comparison_{datetime.now().astimezone().strftime('%Y%m%d_%H%M%S')}")
     (out_dir / "figures").mkdir(parents=True, exist_ok=True)
@@ -609,6 +735,10 @@ def aggregate_runs(run_dirs: list[Path], out_dir: Path | None) -> None:
                 for metric in ("l2_error", "relative_l2_error", "max_abs_error", "max_abs_reference"):
                     key = (family, region, metric)
                     pooled_rows.setdefault(key, {})[mode] = _interval([r[family]["pooled"][region][metric] for r in runs])
+        for metric in ("max_relative_error", "l2_relative_error"):
+            key = ("price", "relative_error_at_tau_1", metric)
+            pooled_rows.setdefault(key, {})[mode] = _interval(
+                [r["price"]["relative_error_at_tau_1"][metric] for r in runs])
             for level_index, row in enumerate(runs[0][family]["per_level"]):
                 for region, values in row.items():
                     is_region = values is None or isinstance(values, dict)
@@ -618,8 +748,12 @@ def aggregate_runs(run_dirs: list[Path], out_dir: Path | None) -> None:
                     level_rows.setdefault(key, {})[mode] = _interval(
                         [r[family]["per_level"][level_index][region]["max_abs_error"]
                          if r[family]["per_level"][level_index][region] is not None else None for r in runs])
-    record = {"runs": {mode: [{"seed": r["seed"], "run_dir": r["run_dir"], "best_iteration": r["best_iteration"],
-                               "best_validation_loss": r["best_validation_loss"]} for r in runs]
+    evaluation_dtypes = sorted({s["evaluation_dtype"] for s in summaries})
+    record = {"evaluation_dtypes": evaluation_dtypes,
+              "runs": {mode: [{"seed": r["seed"], "run_dir": r["run_dir"], "best_iteration": r["best_iteration"],
+                               "best_validation_loss": r["best_validation_loss"],
+                               "evaluation_dtype": r["evaluation_dtype"],
+                               "relative_error_at_tau_1": r["price"]["relative_error_at_tau_1"]} for r in runs]
                        for mode, runs in by_mode.items()},
               "pooled_min_max": [{"family": k[0], "region": k[1], "metric": k[2], **v} for k, v in pooled_rows.items()],
               "per_level_max_abs_error_min_max": [{"family": k[0], "region": k[1], "time_to_maturity": k[2], **v}
@@ -631,12 +765,16 @@ def aggregate_runs(run_dirs: list[Path], out_dir: Path | None) -> None:
         return "-" if value is None or value[0] is None else f"[{value[0]:.3e}, {value[1]:.3e}]"
     header = "| Quantity | Region | Metric | " + " | ".join(
         f"Mode {m}, [min, max] over seeds {[r['seed'] for r in by_mode[m]]}" for m in modes) + " |"
-    lines = [header, "|---|---|---|" + "---|" * len(modes)]
+    dtype_line = f"Evaluation dtype of Phi and of its derivatives: {', '.join(evaluation_dtypes)}; reference in float64."
+    relative_line = ("relative_error_at_tau_1: |Phi - V| / V on the level tau = 1 (t = 0), on the grid points where "
+                     "V > 0 (faces excluded); maximum, and L2 norm (integral of (|Phi - V| / V)^2 ds)^(1/2) by the "
+                     "trapezoidal rule.")
+    lines = [dtype_line, "", relative_line, "", header, "|---|---|---|" + "---|" * len(modes)]
     lines += [f"| {k[0]} | {k[1]} | {k[2]} | " + " | ".join(cell(v.get(m)) for m in modes) + " |"
               for k, v in pooled_rows.items()]
     (out_dir / "comparison_table.md").write_text("\n".join(lines) + "\n")
     header = "| Quantity | Region | tau | " + " | ".join(f"Mode {m}, max abs error [min, max]" for m in modes) + " |"
-    lines = [header, "|---|---|---|" + "---|" * len(modes)]
+    lines = [dtype_line, "", header, "|---|---|---|" + "---|" * len(modes)]
     lines += [f"| {k[0]} | {k[1]} | {k[2]:.3g} | " + " | ".join(cell(v.get(m)) for m in modes) + " |"
               for k, v in sorted(level_rows.items(), key=lambda item: (item[0][0], item[0][1], item[0][2]))]
     (out_dir / "comparison_table_by_level.md").write_text("\n".join(lines) + "\n")
@@ -666,7 +804,8 @@ def aggregate_runs(run_dirs: list[Path], out_dir: Path | None) -> None:
     axes.ravel()[-1].axis("off")
     legend = axes.ravel()[-1].legend(*axes[0, 0].get_legend_handles_labels(), loc="center", fontsize=9)
     note = ("Modes E and P minimise different objectives (P adds three boundary penalties): their loss values are "
-            "not comparable; the price and Greek errors are.")
+            "not comparable; the price and Greek errors are. Evaluation dtype of $\\Phi$ and of its derivatives: "
+            f"{', '.join(evaluation_dtypes)}; reference in float64.")
     finalize_figure(fig, out_dir / "figures" / "errors_by_level_modes.png", legends=[legend],
                     formula=FORMULA_TEXT_MODE_E + "\n" + FORMULA_TEXT_MODE_P + "\n" + FORMULA_TEXT_REFERENCE + "\n"
                     + FORMULA_TEXT_GREEKS + "\n" + note, axes=list(axes.ravel()))
@@ -746,15 +885,25 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--aggregate", type=str, nargs="+", default=None, metavar="RUN_DIR",
                         help="Compare several runs from their summary.yaml files, without training.")
     parser.add_argument("--aggregate-out-dir", type=str, default=None)
+    parser.add_argument("--reevaluate", type=str, nargs="+", default=None, metavar="RUN_DIR",
+                        help="Evaluate the restored state of finished runs again in --evaluation-dtype (weights "
+                             "converted), into <run_dir>/evaluation_<dtype>/, without training.")
+    parser.add_argument("--evaluation-dtype", choices=("float32", "float64"), default="float64",
+                        help="Dtype of Phi, of its Greeks and of the grids for --reevaluate.")
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_arguments()
-    if args.replot is not None or args.aggregate is not None:
+    if args.replot is not None or args.aggregate is not None or args.reevaluate is not None:
         logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s", datefmt="%H:%M:%S")
         logging.getLogger("matplotlib.mathtext").setLevel(logging.WARNING)
-        if args.replot is not None:
+        if args.num_threads is not None:
+            torch.set_num_threads(args.num_threads)
+        if args.reevaluate is not None:
+            for run_dir in args.reevaluate:
+                reevaluate_run(Path(run_dir), args.evaluation_dtype)
+        elif args.replot is not None:
             replot_run(Path(args.replot))
         else:
             aggregate_runs([Path(p) for p in args.aggregate],

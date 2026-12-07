@@ -220,3 +220,40 @@ def test_experiment_script_smoke(mode, tmp_path):
         faces = [max(row["abs_value_on_lower_face"], row["abs_value_on_upper_face"])
                  for row in summary["price"]["per_level"]]
         assert max(faces) == 0.0
+    relative = summary["price"]["relative_error_at_tau_1"]
+    assert relative["number_of_points"] == np.load(run_dir / "evaluation.npz")["s_grid"].shape[1] - 2
+    assert relative["smallest_reference_value"] > 0.0
+
+    # re-evaluation of the restored state in float64: own folder, same keys, training artefacts untouched
+    evaluation_before = (run_dir / "evaluation.npz").read_bytes()
+    command = [sys.executable, str(SCRIPT), "--reevaluate", str(run_dir), "--evaluation-dtype", "float64",
+               "--num-threads", "1"]
+    completed = subprocess.run(command, capture_output=True, text=True, timeout=600)
+    assert completed.returncode == 0, completed.stderr[-4000:]
+    with open(run_dir / "evaluation_float64" / "summary.yaml") as handle:
+        reevaluated = yaml.safe_load(handle)
+    assert reevaluated["evaluation_dtype"] == "float64" and reevaluated["mode"] == mode
+    assert set(reevaluated["price"]["pooled"]) == set(summary["price"]["pooled"])
+    assert set(reevaluated["greeks"]["pooled"]) == set(summary["greeks"]["pooled"])
+    assert np.load(run_dir / "evaluation_float64" / "evaluation.npz")["learned"].dtype == np.float64
+    assert (run_dir / "evaluation.npz").read_bytes() == evaluation_before
+    # float64 evaluation of float32 weights: the price differs from the float32 evaluation by float32 rounding only
+    pooled_32 = summary["price"]["pooled"]["whole_corridor"]["max_abs_error"]
+    pooled_64 = reevaluated["price"]["pooled"]["whole_corridor"]["max_abs_error"]
+    assert abs(pooled_32 - pooled_64) <= 1e-3 * max(pooled_32, 1e-12) + 1e-5
+
+
+def test_relative_error_at_level_excludes_the_two_face_points():
+    s = np.linspace(0.6, 0.9, 7)
+    reference = np.array([1e-90, 0.1, 0.2, 0.3, 0.2, 0.1, 1e-60])
+    learned = reference * np.array([1.0, 1.1, 1.0, 0.9, 1.0, 1.05, 0.0]) + np.array([1e-3, 0, 0, 0, 0, 0, 0])
+    arrays = {"time_to_maturity_levels": np.array([1e-6, 1.0]), "s_grid": np.vstack([s, s]),
+              "learned": np.vstack([learned, learned]), "reference": np.vstack([reference, reference])}
+    sys.path.insert(0, str(SCRIPT.parent))
+    import double_knock_out_put as script
+    metric = script.relative_error_at_level(arrays, 1.0)
+    relative = np.array([0.1, 0.0, 0.1, 0.0, 0.05])
+    assert metric["number_of_points"] == 5
+    assert math.isclose(metric["max_relative_error"], 0.1, rel_tol=1e-12)
+    assert math.isclose(metric["price_at_max_relative_error"], s[1], rel_tol=1e-12)
+    assert math.isclose(metric["l2_relative_error"], math.sqrt(np.trapezoid(relative ** 2, s[1:-1])), rel_tol=1e-12)
