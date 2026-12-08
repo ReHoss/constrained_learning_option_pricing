@@ -66,6 +66,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 from learning_option_pricing.models.resnet import ResNet  # noqa: E402
 from learning_option_pricing.pricing.autocall import (  # noqa: E402
+    EVALUATION_PRICE_RANGE,
     AutocallContract,
     AutocallIntervalTrialSolution,
     AutocallPenaltySampling,
@@ -76,6 +77,8 @@ from learning_option_pricing.pricing.autocall import (  # noqa: E402
     black_scholes_residual,
     far_field_data,
     penalty_terms,
+    price_slice_masks,
+    price_slices,
     profile_distance_to_error_function,
     whole_line_error_function_profile,
 )
@@ -116,8 +119,7 @@ VALIDATION_CHUNK_SIZE = 8192
 CONTINUATION_TABLE_NODES = 4001
 MONTE_CARLO_PATHS = 2_000_000
 #: Evaluation grid: uniform prices of [EVALUATION_S_MIN, EVALUATION_S_MAX] and points clustered at each jump.
-EVALUATION_S_MIN = 0.3
-EVALUATION_S_MAX = 1.7
+EVALUATION_S_MIN, EVALUATION_S_MAX = EVALUATION_PRICE_RANGE
 EVALUATION_PRICE_POINTS = 401
 SIMILARITY_POINTS_PER_SIDE = 50
 SIMILARITY_VARIABLE_MAX = 5.0
@@ -307,27 +309,58 @@ def region_error_metrics(s: np.ndarray, learned: np.ndarray, reference: np.ndarr
     return {"pooled": pooled, "per_level": per_level}
 
 
-def price_error_metrics(arrays: dict, contract: AutocallContract, interval: int) -> dict:
-    """Metrics of one interval from its saved evaluation arrays only (used again by --replot / --aggregate)."""
+#: Evaluated quantities and the keys of their arrays in evaluation.npz (learned, reference).
+QUANTITY_ARRAY_KEYS = {"price": ("learned", "reference"), "delta": ("learned_delta", "reference_delta"),
+                       "gamma": ("learned_gamma", "reference_gamma")}
+
+
+def evaluation_region_masks(arrays: dict, contract: AutocallContract, interval: int) -> dict:
+    """Regions of the evaluation: whole range, jump windows |s - J| + tau <= 0.1 and their complement, and the price
+    slices of :func:`~learning_option_pricing.pricing.autocall.price_slices` (one boolean row per level)."""
     s = arrays["s_grid"]
     tau = arrays["time_to_date_effective"][:, None]
     window = np.zeros_like(s, dtype=bool)
     for location in contract.jump_locations(interval):
         window |= np.abs(s - location) + tau <= EVALUATION_JUMP_WINDOW
     masks = {"whole_range": np.ones_like(window), "jump_windows": window, "outside_jump_windows": ~window}
-    metrics = region_error_metrics(s, arrays["learned"], arrays["reference"], masks)
+    masks.update(price_slice_masks(s, contract))
+    return masks
+
+
+def quantity_error_metrics(arrays: dict, contract: AutocallContract, interval: int, quantity: str) -> dict:
+    """Metrics of one quantity (price, delta or gamma) of one interval, from its saved evaluation arrays only (used
+    again by --replot / --aggregate): per level and pooled over the levels, on every region of
+    :func:`evaluation_region_masks`, and on the start slice tau = t_i - t_(i-1)."""
+    learned_key, reference_key = QUANTITY_ARRAY_KEYS[quantity]
+    s, learned, reference = arrays["s_grid"], arrays[learned_key], arrays[reference_key]
+    masks = evaluation_region_masks(arrays, contract, interval)
+    metrics = region_error_metrics(s, learned, reference, masks)
     for level, row in enumerate(metrics["per_level"]):
         row["time_to_date"] = float(arrays["time_to_date_levels"][level])
         row["time_to_date_effective"] = float(arrays["time_to_date_effective"][level])
     start = -1  # the last level is tau = t_i - t_(i-1), the start slice of the interval
-    relative = np.abs(arrays["learned"][start] - arrays["reference"][start]) / np.abs(arrays["reference"][start])
     metrics["start_slice"] = {
         "time_to_date": float(arrays["time_to_date_levels"][start]),
-        "max_abs_error": float(np.abs(arrays["learned"][start] - arrays["reference"][start]).max()),
+        "max_abs_error": float(np.abs(learned[start] - reference[start]).max()),
         "relative_l2_error": metrics["per_level"][start]["whole_range"]["relative_l2_error"],
-        "max_relative_error": float(relative.max()),
-        "price_at_max_relative_error": float(s[start][int(np.argmax(relative))])}
+        "max_abs_error_by_slice": {name: metrics["per_level"][start][name]["max_abs_error"]
+                                   for name, _, _ in price_slices(contract)}}
+    if quantity == "price":  # V > 0 on the range; the Greeks may vanish, so no pointwise relative error for them
+        relative = np.abs(learned[start] - reference[start]) / np.abs(reference[start])
+        metrics["start_slice"]["max_relative_error"] = float(relative.max())
+        metrics["start_slice"]["price_at_max_relative_error"] = float(s[start][int(np.argmax(relative))])
     return metrics
+
+
+def trial_solution_greeks(model: AutocallIntervalTrialSolution, s: torch.Tensor, t: torch.Tensor
+                          ) -> tuple[np.ndarray, np.ndarray]:
+    """(d_s Phi, d_ss Phi) by automatic differentiation of the whole trial solution, in the training dtype."""
+    s = s.detach().clone().requires_grad_(True)
+    with torch.enable_grad():
+        value = model(s, t.detach())
+        (delta,) = torch.autograd.grad(value.sum(), s, create_graph=True)
+        (gamma,) = torch.autograd.grad(delta.sum(), s)
+    return delta.detach().to(torch.float64).numpy(), gamma.detach().to(torch.float64).numpy()
 
 
 def evaluate_interval(model: AutocallIntervalTrialSolution, pricer: AutocallReferencePricer,
@@ -342,23 +375,28 @@ def evaluate_interval(model: AutocallIntervalTrialSolution, pricer: AutocallRefe
     grids = [level_price_grid(contract, interval, tau) for tau in levels]
     s_seen = np.empty((levels.size, grids[0].size))
     learned, reference = np.empty_like(s_seen), np.empty_like(s_seen)
+    learned_delta, learned_gamma = np.empty_like(s_seen), np.empty_like(s_seen)
+    reference_delta, reference_gamma = np.empty_like(s_seen), np.empty_like(s_seen)
     tau_effective = np.empty(levels.size)
     model.eval()
-    with torch.no_grad():
-        for index, tau in enumerate(levels):
-            s_model = torch.from_numpy(grids[index]).to(dtype)
-            t_model = torch.full_like(s_model, date - tau)
-            # The time the model sees, rounded to the training dtype; capped at the interval length (the start
-            # date rounds to a value at most one unit in the last place away, measured below).
-            tau_effective[index] = min(date - float(t_model[0].to(torch.float64)), length)
-            s_seen[index] = s_model.to(torch.float64).numpy()
+    for index, tau in enumerate(levels):
+        s_model = torch.from_numpy(grids[index]).to(dtype)
+        t_model = torch.full_like(s_model, date - tau)
+        # The time the model sees, rounded to the training dtype; capped at the interval length (the start
+        # date rounds to a value at most one unit in the last place away, measured below).
+        tau_effective[index] = min(date - float(t_model[0].to(torch.float64)), length)
+        s_seen[index] = s_model.to(torch.float64).numpy()
+        with torch.no_grad():
             learned[index] = model(s_model, t_model).to(torch.float64).numpy()
-            reference[index] = pricer.price_on_interval(interval, s_seen[index], tau_effective[index])
+        learned_delta[index], learned_gamma[index] = trial_solution_greeks(model, s_model, t_model)
+        reference[index], reference_delta[index], reference_gamma[index] = pricer.price_and_greeks_on_interval(
+            interval, s_seen[index], tau_effective[index])
     rounding = float(np.max(np.abs(tau_effective - levels)))
     arrays = {"s_grid": s_seen, "time_to_date_levels": levels, "time_to_date_effective": tau_effective,
-              "learned": learned, "reference": reference}
-    metrics = {"price": price_error_metrics(arrays, contract, interval),
-               "largest_time_rounding": rounding}
+              "learned": learned, "reference": reference, "learned_delta": learned_delta,
+              "reference_delta": reference_delta, "learned_gamma": learned_gamma, "reference_gamma": reference_gamma}
+    metrics = {quantity: quantity_error_metrics(arrays, contract, interval, quantity) for quantity in QUANTITY_ARRAY_KEYS}
+    metrics["largest_time_rounding"] = rounding
 
     # Constraint violations on deterministic grids.
     s_terminal = torch.linspace(model.price_range.lower, model.price_range.upper, 20001, dtype=torch.float64).to(dtype)
@@ -595,6 +633,12 @@ FORMULA_TEXT_COMMON = (
 )
 
 
+MODE_COLOURS = {"enrichment": "tab:blue", "learned_profile": "tab:orange", "penalty": "tab:green"}
+FORMULA_TEXT_GREEKS = (r"Greeks: $\partial_s\Phi_i$, $\partial_{ss}\Phi_i$ by automatic differentiation (training dtype); "
+                       r"$\partial_sV$, $\partial_{ss}V$ of the reference by differentiation of the Gaussian kernel "
+                       r"under the integral (float64)")
+
+
 def formula_text(mode: str) -> str:
     return FORMULA_TEXT_MODE[mode] + "\n" + FORMULA_TEXT_COMMON
 
@@ -662,21 +706,46 @@ def plot_price_and_error(arrays: dict, mode: str, interval: int, out_path: Path)
 
 def plot_errors_by_level(summary: dict, mode: str, out_path: Path) -> None:
     intervals = sorted((int(k) for k in summary["intervals"]), reverse=True)
-    fig, axes = plt.subplots(1, len(intervals), figsize=(4.6 * len(intervals) + 2.5, 4.6), squeeze=False)
-    fig.subplots_adjust(bottom=0.32, wspace=0.3, right=0.82)
-    for ax, interval in zip(axes[0], intervals):
-        rows = summary["intervals"][interval]["evaluation"]["price"]["per_level"]
-        for region, colour, label in (("jump_windows", "tab:blue", "Jump windows"),
-                                      ("outside_jump_windows", "tab:green", "Outside the jump windows")):
-            pairs = [(row["time_to_date"], row[region]["max_abs_error"]) for row in rows if row[region] is not None]
-            if pairs:
-                ax.loglog(*zip(*pairs), color=colour, marker="o", lw=1.3, label=label)
-        ax.set_xlabel(r"Time to date $\tau$")
-        ax.set_ylabel(r"$\max|e(\cdot,t_i-\tau)|$ on the region")
-        ax.set_title(f"Interval {interval}")
-    fig.suptitle(f"Maximal absolute price error by level, mode {mode}")
+    quantities = list(QUANTITY_ARRAY_KEYS)
+    fig, axes = plt.subplots(len(quantities), len(intervals), figsize=(4.6 * len(intervals) + 2.5,
+                                                                       3.4 * len(quantities)), squeeze=False)
+    fig.subplots_adjust(bottom=0.2, hspace=0.45, wspace=0.3, right=0.82)
+    for column, interval in enumerate(intervals):
+        for row_index, quantity in enumerate(quantities):
+            ax = axes[row_index, column]
+            rows = summary["intervals"][interval]["evaluation"][quantity]["per_level"]
+            for region, colour, label in (("jump_windows", "tab:blue", "Jump windows"),
+                                          ("outside_jump_windows", "tab:green", "Outside the jump windows")):
+                pairs = [(row["time_to_date"], row[region]["max_abs_error"]) for row in rows if row[region] is not None]
+                if pairs:
+                    ax.loglog(*zip(*pairs), color=colour, marker="o", ms=3, lw=1.3, label=label)
+            ax.set_xlabel(r"Time to date $\tau$")
+            ax.set_ylabel(f"Max abs. error, {quantity.capitalize()}")
+            ax.set_title(f"Interval {interval}, {quantity.capitalize()}")
+    fig.suptitle(f"Maximal absolute errors by level, mode {mode}")
     legend = axes[0, -1].legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), fontsize=8)
-    finalize_figure(fig, out_path, legends=[legend], formula=formula_text(mode), axes=list(axes[0]))
+    finalize_figure(fig, out_path, legends=[legend], formula=formula_text(mode) + "\n" + FORMULA_TEXT_GREEKS,
+                    axes=list(axes.ravel()))
+
+
+def plot_greek_errors(arrays: dict, mode: str, interval: int, out_path: Path) -> None:
+    levels = arrays["time_to_date_levels"]
+    shown = _shown_levels(levels)
+    colours = plt.cm.viridis(np.linspace(0.05, 0.85, len(shown)))
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5.0))
+    fig.subplots_adjust(bottom=0.32, wspace=0.3, right=0.82)
+    for ax, (quantity, symbol) in zip(axes, (("delta", r"\partial_s"), ("gamma", r"\partial_{ss}"))):
+        learned_key, reference_key = QUANTITY_ARRAY_KEYS[quantity]
+        for colour, index in zip(colours, shown):
+            ax.semilogy(arrays["s_grid"][index], np.abs(arrays[learned_key][index] - arrays[reference_key][index])
+                        + 1e-300, color=colour, lw=1.3, label=_level_label(levels[index]))
+        ax.set_xlabel("Price $s$")
+        ax.set_ylabel(rf"$|{symbol}\Phi_i-{symbol}V|$")
+        ax.set_title(f"{quantity.capitalize()} error, interval {interval}, mode {mode}")
+    legend = axes[1].legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), fontsize=8)
+    finalize_figure(fig, out_path, legends=[legend], formula=formula_text(mode) + "\n" + FORMULA_TEXT_GREEKS,
+                    axes=list(axes))
+
 
 
 def plot_learned_profiles(evaluations: dict, out_path: Path) -> None:
@@ -722,6 +791,7 @@ def replot_run(run_dir: Path) -> None:
             histories[interval] = yaml.safe_load(handle)
         evaluations[interval] = dict(np.load(interval_dir / "evaluation.npz"))
         plot_price_and_error(evaluations[interval], mode, interval, figures / f"price_and_error_interval_{interval}.png")
+        plot_greek_errors(evaluations[interval], mode, interval, figures / f"greek_errors_interval_{interval}.png")
     plot_training_histories(histories, mode, figures / "training_history.png")
     plot_errors_by_level(summary, mode, figures / "errors_by_level.png")
     if mode == "learned_profile":
@@ -741,9 +811,17 @@ def _median_interval(values: list) -> dict:
             "number_of_runs": len(values)}
 
 
+AGGREGATE_REGIONS = ("whole_range", "jump_windows", "outside_jump_windows")
+
+
+def _interval_row(summary: dict, interval: int) -> dict | None:
+    return summary["intervals"].get(interval) or summary["intervals"].get(str(interval))
+
+
 def aggregate_runs(run_dirs: list[Path], out_dir: Path | None) -> None:
-    """Per mode, median [minimum, maximum] over the runs (seeds) of the headline and per-interval metrics; a
-    markdown table, a yaml file and a figure of the maximal error by level."""
+    """Per mode, median [minimum, maximum] over the runs (seeds) of the maximal absolute error of the price, Delta and
+    Gamma, per interval and per price slice, at the start slice t = t_(i-1) and pooled over the levels, read from the
+    saved summaries (no training, no loss value); a yaml file, a markdown file and figures."""
     summaries = []
     for run_dir in run_dirs:
         path = run_dir / "summary.yaml"
@@ -756,78 +834,133 @@ def aggregate_runs(run_dirs: list[Path], out_dir: Path | None) -> None:
         raise SystemExit("ERROR: no finished run among the given directories.")
     out_dir = out_dir or script_data_dir(__file__) / "aggregates" / datetime.now().astimezone().strftime("%Y%m%d_%H%M%S")
     out_dir.mkdir(parents=True, exist_ok=True)
+    contract = contract_from_values(_run_contract(summaries[0][0]))
+    slice_names = [name for name, _, _ in price_slices(contract)]
+    regions = list(AGGREGATE_REGIONS) + slice_names
     modes = [m for m in MODES if any(s["mode"] == m for _, s in summaries)]
     intervals = sorted({int(k) for _, s in summaries for k in s["intervals"]}, reverse=True)
     table = {}
     for mode in modes:
         runs = [s for _, s in summaries if s["mode"] == mode]
         entry = {"seeds": sorted(s["seed"] for s in runs),
-                 "inception_abs_error": _median_interval([s.get("inception", {}).get("abs_error") for s in runs])}
+                 "inception_price_abs_error": _median_interval([s["inception"]["abs_error"] for s in runs])}
         for interval in intervals:
-            rows = [s["intervals"].get(interval) or s["intervals"].get(str(interval)) for s in runs]
-            rows = [r for r in rows if r is not None]
-            entry[f"interval_{interval}"] = {
-                "start_slice_relative_l2_error": _median_interval(
-                    [r["evaluation"]["price"]["start_slice"]["relative_l2_error"] for r in rows]),
-                "jump_windows_max_abs_error": _median_interval(
-                    [r["evaluation"]["price"]["pooled"]["jump_windows"]["max_abs_error"] for r in rows]),
-                "outside_jump_windows_max_abs_error": _median_interval(
-                    [r["evaluation"]["price"]["pooled"]["outside_jump_windows"]["max_abs_error"] for r in rows]),
-                "terminal_constraint_violation": _median_interval(
-                    [r["evaluation"]["constraint_violation"]["terminal_max_abs"] for r in rows]),
-            }
+            rows = [r for r in (_interval_row(s, interval) for s in runs) if r is not None]
+            per_quantity = {}
+            for quantity in QUANTITY_ARRAY_KEYS:
+                metrics = [r["evaluation"][quantity] for r in rows]
+                per_quantity[quantity] = {
+                    "start_slice_max_abs_error": {
+                        region: _median_interval([m["per_level"][-1][region]["max_abs_error"]
+                                                  if m["per_level"][-1][region] is not None else None for m in metrics])
+                        for region in regions},
+                    "all_levels_max_abs_error": {
+                        region: _median_interval([m["pooled"][region]["max_abs_error"] for m in metrics])
+                        for region in regions},
+                    "start_slice_relative_l2_error": _median_interval(
+                        [m["start_slice"]["relative_l2_error"] for m in metrics])}
+            entry[f"interval_{interval}"] = per_quantity
         table[mode] = entry
     with open(out_dir / "aggregate.yaml", "w") as handle:
-        yaml.safe_dump({"runs": [str(p.resolve()) for p, _ in summaries], "by_mode": table}, handle, sort_keys=False)
+        yaml.safe_dump({"runs": [str(p.resolve()) for p, _ in summaries], "price_slices": [list(x) for x in
+                                                                                          price_slices(contract)],
+                        "by_mode": table}, handle, sort_keys=False)
 
     def cell(stats: dict) -> str:
         if stats["median"] is None:
             return "not measured"
-        return f"{stats['median']:.3e} [{stats['minimum']:.3e}, {stats['maximum']:.3e}]"
+        return f"{stats['median']:.2e} [{stats['minimum']:.2e}, {stats['maximum']:.2e}]"
 
-    lines = ["Median [minimum, maximum] over the seeds.", "",
-             "| Mode | Seeds | Abs. error at (S_0, 0) | " + " | ".join(
-                 f"Interval {i}: rel. L2 at t_(i-1) | Interval {i}: max error, jump windows" for i in intervals) + " |",
-             "|" + "---|" * (3 + 2 * len(intervals))]
+    lines = ["Maximal absolute error |Phi - V|, |d_s Phi - d_s V|, |d_ss Phi - d_ss V| on each price slice: median "
+             "[minimum, maximum] over the seeds. Slices: " + ", ".join(f"{n} = [{a:g}, {b:g})" for n, a, b in
+                                                                      price_slices(contract)) + " (last one closed).", "",
+             "| Mode | Seeds | Price error at (S_0, 0) |", "|---|---|---|"]
     for mode, entry in table.items():
-        cells = [mode, ",".join(map(str, entry["seeds"])), cell(entry["inception_abs_error"])]
+        lines.append(f"| {mode} | {','.join(map(str, entry['seeds']))} | {cell(entry['inception_price_abs_error'])} |")
+    for key, title in (("start_slice_max_abs_error", "at the start slice t = t_(i-1)"),
+                       ("all_levels_max_abs_error", "over all the levels tau_k")):
         for interval in intervals:
-            cells += [cell(entry[f"interval_{interval}"]["start_slice_relative_l2_error"]),
-                      cell(entry[f"interval_{interval}"]["jump_windows_max_abs_error"])]
-        lines.append("| " + " | ".join(cells) + " |")
+            for quantity in QUANTITY_ARRAY_KEYS:
+                lines += ["", f"### Interval {interval}, {quantity.capitalize()}, {title}", "",
+                          "| Mode | " + " | ".join(slice_names + ["Jump windows", "Whole range"]) + " |",
+                          "|---|" + "---|" * (len(slice_names) + 2)]
+                for mode, entry in table.items():
+                    stats = entry[f"interval_{interval}"][quantity][key]
+                    lines.append(f"| {mode} | " + " | ".join(cell(stats[r]) for r in slice_names
+                                                            + ["jump_windows", "whole_range"]) + " |")
     (out_dir / "aggregate.md").write_text("\n".join(lines) + "\n")
+    plot_aggregate_by_slice(table, intervals, slice_names, modes, out_dir / "errors_by_slice_by_mode.png")
+    for quantity in QUANTITY_ARRAY_KEYS:
+        plot_aggregate_by_level(summaries, intervals, modes, quantity,
+                                out_dir / f"errors_by_level_by_mode_{quantity}.png")
+    logger.info(f"aggregate of {len(summaries)} runs -> {out_dir.resolve()}")
+    logger.info("\n" + "\n".join(lines))
 
+
+def _run_contract(run_dir: Path) -> dict:
+    with open(run_dir / "metadata.yaml") as handle:
+        return yaml.safe_load(handle)["contract"]
+
+
+def plot_aggregate_by_slice(table: dict, intervals: list, slice_names: list, modes: list, out_path: Path) -> None:
+    quantities = list(QUANTITY_ARRAY_KEYS)
+    fig, axes = plt.subplots(len(quantities), len(intervals), figsize=(4.6 * len(intervals) + 2.5,
+                                                                       3.3 * len(quantities)), squeeze=False)
+    fig.subplots_adjust(bottom=0.22, hspace=0.6, wspace=0.35, right=0.82)
+    positions = np.arange(len(slice_names))
+    for column, interval in enumerate(intervals):
+        for row, quantity in enumerate(quantities):
+            ax = axes[row, column]
+            for offset, mode in zip(np.linspace(-0.2, 0.2, len(modes)), modes):
+                stats = table[mode][f"interval_{interval}"][quantity]["start_slice_max_abs_error"]
+                median = np.array([stats[n]["median"] if stats[n]["median"] is not None else np.nan
+                                   for n in slice_names])
+                low = np.array([stats[n]["minimum"] if stats[n]["minimum"] is not None else np.nan for n in slice_names])
+                high = np.array([stats[n]["maximum"] if stats[n]["maximum"] is not None else np.nan
+                                 for n in slice_names])
+                ax.errorbar(positions + offset, median, yerr=[median - low, high - median], fmt="o", ms=4,
+                            color=MODE_COLOURS[mode], capsize=2, label=mode)
+            ax.set_yscale("log")
+            ax.set_xticks(positions)
+            ax.set_xticklabels([n.removeprefix("s_").replace("_", "-") for n in slice_names], fontsize=7, rotation=30)
+            ax.set_xlabel("Price slice $s$")
+            ax.set_ylabel(f"Max abs. error, {quantity.capitalize()}")
+            ax.set_title(f"Interval {interval}, {quantity.capitalize()}, $t=t_{{i-1}}$", fontsize=9)
+    legend = axes[0, -1].legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), fontsize=8,
+                                title="Median, range over seeds")
+    fig.suptitle("Errors at the start slice of each interval, by price slice")
+    finalize_figure(fig, out_path, legends=[legend],
+                    formula="\n".join(FORMULA_TEXT_MODE[m] for m in modes) + "\n" + FORMULA_TEXT_COMMON + "\n"
+                    + FORMULA_TEXT_GREEKS, axes=list(axes.ravel()))
+
+
+def plot_aggregate_by_level(summaries: list, intervals: list, modes: list, quantity: str, out_path: Path) -> None:
     fig, axes = plt.subplots(1, len(intervals), figsize=(4.6 * len(intervals) + 2.5, 4.6), squeeze=False)
     fig.subplots_adjust(bottom=0.32, wspace=0.3, right=0.82)
-    colours = {"enrichment": "tab:blue", "learned_profile": "tab:orange", "penalty": "tab:green"}
     for ax, interval in zip(axes[0], intervals):
         for mode in modes:
             curves = []
             for _, s in summaries:
-                if s["mode"] != mode:
-                    continue
-                row = s["intervals"].get(interval) or s["intervals"].get(str(interval))
-                if row is None:
-                    continue
-                per_level = row["evaluation"]["price"]["per_level"]
-                curves.append([(r["time_to_date"], r["whole_range"]["max_abs_error"]) for r in per_level])
+                row = _interval_row(s, interval) if s["mode"] == mode else None
+                if row is not None:
+                    curves.append([(r["time_to_date"], r["whole_range"]["max_abs_error"])
+                                   for r in row["evaluation"][quantity]["per_level"]])
             if not curves:
                 continue
             tau = np.array([x for x, _ in curves[0]])
             values = np.array([[y for _, y in c] for c in curves])
-            ax.loglog(tau, np.median(values, axis=0), color=colours[mode], lw=1.5, marker="o", ms=3,
+            ax.loglog(tau, np.median(values, axis=0), color=MODE_COLOURS[mode], lw=1.5, marker="o", ms=3,
                       label=f"{mode} (median, {len(curves)} seeds)")
-            ax.fill_between(tau, values.min(axis=0), values.max(axis=0), color=colours[mode], alpha=0.2)
+            ax.fill_between(tau, values.min(axis=0), values.max(axis=0), color=MODE_COLOURS[mode], alpha=0.2)
         ax.set_xlabel(r"Time to date $\tau$")
-        ax.set_ylabel(r"$\max|e(\cdot,t_i-\tau)|$ on $[0.3, 1.7]$")
+        ax.set_ylabel(rf"Max abs. error on $[{EVALUATION_S_MIN:g},{EVALUATION_S_MAX:g}]$, {quantity.capitalize()}")
         ax.set_title(f"Interval {interval}")
-    fig.suptitle("Maximal absolute price error by level: median and range over the seeds")
+    fig.suptitle(f"Maximal absolute error of the {quantity} by level: median and range over the seeds")
     legend = axes[0, -1].legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), fontsize=8)
-    finalize_figure(fig, out_dir / "errors_by_level_by_mode.png", legends=[legend],
-                    formula="\n".join(FORMULA_TEXT_MODE[m] for m in modes) + "\n" + FORMULA_TEXT_COMMON,
-                    axes=list(axes[0]))
-    logger.info(f"aggregate of {len(summaries)} runs -> {out_dir.resolve()}")
-    logger.info("\n" + "\n".join(lines))
+    finalize_figure(fig, out_path, legends=[legend],
+                    formula="\n".join(FORMULA_TEXT_MODE[m] for m in modes) + "\n" + FORMULA_TEXT_COMMON
+                    + ("" if quantity == "price" else "\n" + FORMULA_TEXT_GREEKS), axes=list(axes[0]))
+
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -1014,13 +1147,16 @@ def main() -> None:
             with open(summary_path, "w") as handle:
                 yaml.safe_dump(interval_summaries[interval], handle, sort_keys=False)
             metrics = evaluation["metrics"]
-            for region, values in metrics["price"]["pooled"].items():
-                logger.info(f"[interval {interval}] price, {region}, pooled over the levels: {values}")
-            for row in metrics["price"]["per_level"]:
-                maxima = {k: (None if v is None else f"{v['max_abs_error']:.3e}") for k, v in row.items()
-                          if isinstance(v, dict) or v is None}
-                logger.info(f"[interval {interval}] tau={row['time_to_date']:.4g}: maximal absolute errors {maxima}")
-            logger.info(f"[interval {interval}] start slice t = t_(i-1): {metrics['price']['start_slice']}")
+            for quantity in QUANTITY_ARRAY_KEYS:
+                for region, values in metrics[quantity]["pooled"].items():
+                    logger.info(f"[interval {interval}] {quantity}, {region}, pooled over the levels: {values}")
+                for row in metrics[quantity]["per_level"]:
+                    maxima = {k: (None if v is None else f"{v['max_abs_error']:.3e}") for k, v in row.items()
+                              if isinstance(v, dict) or v is None}
+                    logger.info(f"[interval {interval}] {quantity}, tau={row['time_to_date']:.4g}: maximal absolute "
+                                f"errors {maxima}")
+                logger.info(f"[interval {interval}] {quantity}, start slice t = t_(i-1): "
+                            f"{metrics[quantity]['start_slice']}")
             logger.info(f"[interval {interval}] constraint violations: {metrics['constraint_violation']}")
             logger.info(f"[interval {interval}] far-field data against the reference: {metrics['far_field_datum_error']}")
             logger.info(f"[interval {interval}] largest rounding of tau in the training dtype: "
