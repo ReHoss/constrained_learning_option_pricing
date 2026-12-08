@@ -59,7 +59,9 @@ $$
   step; $\delta_0=0.05$, $\delta_1=0.15$.
 - **Exact part.** $U_N=s-C(s;P,\tau)$ (the Black–Scholes price of the payoff $\min(s,P)$) and
   $U_i=-\kappa_i\,C(s;A,\tau)$ for $i<N$, with $C$ the Black–Scholes call and
-  $\kappa_i=F_i'(A)$. Since $\mathcal L^{BS}U_i=0$, $U_i$ is excluded from the residual computed
+  $\kappa_i=F_i'(A)$, the derivative of the spline table of the trained network $\Phi_{i+1}(\cdot,t_i)$. It is an
+  approximation of $\partial_sV(A,t_i^+)$, not that quantity: the two are recorded in every run (`datum` in
+  `interval_summary.yaml`). Since $\mathcal L^{BS}U_i=0$, $U_i$ is excluded from the residual computed
   by automatic differentiation.
 - **Frozen part.** $h_N(s)=\sum_J(1-\eta(|s-J|))\,\Delta_J\mathbf 1_{s\ge J}$ and, for $i<N$,
   $h_i(s)=\bar F_i(s)+(1-\eta(|s-A|))\,\Delta_i\mathbf 1_{s\ge A}$, where $\bar F_i=F_i$ on $s<A$
@@ -124,14 +126,46 @@ validation set of 65536 points. Float32, 4 threads.
   $V=(1+c_i)\,D(s;A,\tau)+e^{-r\tau}\int_{-12}^{\min(z_A,12)}F^{\mathrm{ex}}_{i+1}(e^{m+\sigma\sqrt\tau z})\,\varphi(z)\,dz$,
   computed by Gauss–Legendre quadrature (256 nodes). $F^{\mathrm{ex}}_{i+1}$ is the closed form
   on $Q_N$, or a cubic spline in $\ln s$ of the previous level (6001 nodes).
+- Greeks, with $x=\ln s$: $\partial_sV=V_x/s$, $\partial_{ss}V=(V_{xx}-V_x)/s^2$. On $Q_N$ in closed form. On
+  $Q_i$, $i<N$, the integral written in the absolute log-price $y$ depends on $x$ only through the Gaussian kernel;
+  with $y=m+\sigma\sqrt\tau z$, $\partial_x$ multiplies the integrand by $z/(\sigma\sqrt\tau)$ and $\partial_{xx}$
+  by $(z^2-1)/(\sigma^2\tau)$, so no derivative of the continuation value enters.
 - Checks: halving the quadrature nodes and the table points changes the price by at most
   $10^{-10}$ (test); the reference agrees with Monte Carlo at $(S_0,0)$ within 4 standard errors
   (test, $10^6$ paths). Each run logs the Monte-Carlo check with $2\times10^6$ paths.
+
+### Independent validation by Crank–Nicolson with Rannacher start-up
+
+`learning_option_pricing/solvers/autocall_crank_nicolson.py` solves the same cascade on a uniform grid in
+$x=\ln s$, $\Delta x=|\ln P|/M$ (so that $\ln P$ and $\ln A$ are nodes), $x\in[-5,3]$ with the lateral data of
+Section 2, $K=2M$ time steps per interval, the first two replaced by four implicit Euler half-steps after each
+date (Rannacher start-up), and the datum at a jump node equal to the mean of its one-sided limits. The datum of
+$Q_i$ is built from its own solution on $Q_{i+1}$: only the contract is shared with the reference. Greeks by
+central differences.
+
+Measured (`experiments/python_scripts/exp_autocall/validate_reference_crank_nicolson.py`, run
+`data/validate_reference_crank_nicolson/20261208_221151_grids64-128-256-512-1024/`), on the grid nodes of
+$[0.3,1.7]$, at $\tau\in\{L/64,L/16,L/4,L\}$, $L=1/3$, $M\in\{64,\dots,1024\}$:
+
+- the ratio of the maximal differences between consecutive grids lies in $[3.98,4.14]$ for $\tau\ge L/16$ (price,
+  Delta, Gamma, three intervals), i.e. second-order convergence of the Crank–Nicolson solution to the reference;
+- at $\tau\in\{L/4,L\}$, the Richardson extrapolation $(4q_{1024}-q_{512})/3$ differs from the reference by at most
+  $3.1\times10^{-11}$ (price), $5.1\times10^{-10}$ (Delta) and $3.6\times10^{-8}$ (Gamma);
+- at $\tau=L/64=5.2\times10^{-3}$, the Crank–Nicolson solution is not yet in its asymptotic regime near the
+  jumps (ratios up to 6.4 between $M=64$ and $M=128$), and the extrapolated Gamma differs by up to $0.28$ on $Q_3$.
+
+The levels $\tau<L/64$ of the evaluation (down to $10^{-6}$) are not covered by this comparison; there the
+reference is checked only by its limit at $\tau\to0$ and by finite differences of its own price.
 
 ## 8. Evaluation
 
 For each interval: levels $\tau_k=10^{-6+k/2}<t_i-t_{i-1}$ and $\tau=t_i-t_{i-1}$; prices: 401
 uniform points of $[0.3,1.7]$ and 50 points per side of each jump, uniform in the similarity
-variable. Regions: jump windows $|s-J|+\tau\le0.1$ and their complement. Also recorded: the error
+variable. Quantities: price, $\partial_s$ and $\partial_{ss}$ (automatic differentiation of the whole trial
+solution, training dtype) against those of the reference. Regions: jump windows $|s-J|+\tau\le0.1$, their
+complement, and the price slices $[0.3,P-0.1)$, $[P-0.1,P+0.1)$, $[P+0.1,A-0.1)$, $[A-0.1,A+0.1)$, $[A+0.1,1.7]$
+(`price_slices`; the same slices on every interval). `--aggregate` reports, per mode, interval, quantity and
+slice, the median, minimum and maximum over the seeds of the maximal absolute error at $t=t_{i-1}$ and over all
+levels, and the price error at $(S_0,0)$; it reports no loss value. Also recorded: the error
 of the datum $F_i$ against the exact continuation value on $s<A$, the learned and exact
 $\Delta_i$ and $\kappa_i$, the violations of the constraints, and the price at $(S_0,0)$.
