@@ -141,6 +141,32 @@ class AutocallContract:
             raise ValueError(f"interval must be in 1..{self.number_of_intervals}; got {interval}.")
 
 
+#: Price range and half-width of the slices of the evaluation (see :func:`price_slices`).
+EVALUATION_PRICE_RANGE = (0.3, 1.7)
+PRICE_SLICE_HALF_WIDTH = 0.1
+
+
+def price_slices(contract: AutocallContract) -> list[tuple[str, float, float]]:
+    r"""Partition of the evaluation range :math:`[0.3, 1.7]` into slices :math:`[\text{lower}, \text{upper})` (the last
+    one closed), with edges :math:`0.3,\ P \pm 0.1,\ A \pm 0.1,\ 1.7`: one slice centred on each of :math:`P` and
+    :math:`A`, and the slices between them. With :math:`P = 0.6`, :math:`A = 1`: :math:`[0.3, 0.5)`, :math:`[0.5, 0.7)`,
+    :math:`[0.7, 0.9)`, :math:`[0.9, 1.1)`, :math:`[1.1, 1.7]`. The same slices are used on every interval."""
+    low, high = EVALUATION_PRICE_RANGE
+    w = PRICE_SLICE_HALF_WIDTH
+    edges = [low, contract.protection_level - w, contract.protection_level + w, contract.recall_level - w,
+             contract.recall_level + w, high]
+    if any(b <= a for a, b in zip(edges[:-1], edges[1:])):
+        raise ValueError(f"the slice edges {edges} are not increasing for this contract.")
+    return [(f"s_{a:g}_{b:g}", a, b) for a, b in zip(edges[:-1], edges[1:])]
+
+
+def price_slice_masks(s, contract: AutocallContract) -> dict:
+    """Boolean masks (numpy) of :func:`price_slices` for the array ``s``; the last slice includes its upper end."""
+    slices = price_slices(contract)
+    return {name: (s >= a) & ((s < b) if index < len(slices) - 1 else (s <= b))
+            for index, (name, a, b) in enumerate(slices)}
+
+
 # ---------------------------------------------------------------------------------------------------
 # Closed forms in torch
 # ---------------------------------------------------------------------------------------------------

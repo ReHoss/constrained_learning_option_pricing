@@ -28,7 +28,10 @@ from learning_option_pricing.pricing.autocall import (
     black_scholes_cash_or_nothing_digital,
     black_scholes_residual,
     far_field_data,
+    price_slice_masks,
+    price_slices,
 )
+from learning_option_pricing.solvers.autocall_crank_nicolson import solve_autocall_crank_nicolson
 from learning_option_pricing.pricing.autocall_reference import (
     AutocallReferencePricer,
     black_scholes_call_numpy,
@@ -117,6 +120,51 @@ def test_torch_and_numpy_closed_forms_agree():
                                                          torch.full((s.size,), tau)).numpy()
         assert np.allclose(call, black_scholes_call_numpy(s, 0.8, 0.03, 0.3, tau), atol=1e-13)
         assert np.allclose(digital, cash_or_nothing_digital_numpy(s, 0.8, 0.03, 0.3, tau), atol=1e-13)
+
+
+def test_reference_greeks_agree_with_finite_differences_of_the_reference_price(pricer):
+    """Consistency of the analytic Greeks with the price (same code path for the continuation value)."""
+    s = np.linspace(0.3, 1.7, 29)
+    step = 1e-4
+    for interval in (1, 2, 3):
+        for tau in (0.05, CONTRACT.interval_length(interval)):
+            _, delta, gamma = pricer.price_and_greeks_on_interval(interval, s, tau)
+            up, middle, down = (pricer.price_on_interval(interval, s + h, tau) for h in (step, 0.0, -step))
+            assert np.max(np.abs(delta - (up - down) / (2.0 * step))) < 1e-6 * np.max(np.abs(delta)) + 1e-9
+            assert np.max(np.abs(gamma - (up - 2.0 * middle + down) / step**2)) < 2e-5 * np.max(np.abs(gamma))
+
+
+def test_reference_agrees_with_an_independent_crank_nicolson_solver_at_second_order(pricer):
+    """Independent validation of price, Delta, Gamma: the Crank-Nicolson / Rannacher difference to the reference
+    decreases by a factor of 4 per grid halving (second order), and its Richardson extrapolation agrees with the
+    reference far below the discretisation error, at tau = L/4 and tau = L on each interval."""
+    errors = {}
+    solutions = {}
+    for cells in (128, 256):
+        steps = 2 * cells
+        solutions[cells] = solve_autocall_crank_nicolson(CONTRACT, cells, steps, (steps // 4, steps))
+    for interval in (1, 2, 3):
+        for level in (0, 1):
+            coarse_s, *coarse = solutions[128].greeks(interval)
+            fine_s, *fine = solutions[256].greeks(interval)
+            keep = (coarse_s >= 0.3) & (coarse_s <= 1.7)
+            fine_index = np.searchsorted(fine_s, coarse_s[keep])
+            assert np.allclose(fine_s[fine_index], coarse_s[keep], rtol=0.0, atol=1e-12)
+            tau = solutions[128].time_to_date(interval)[level]
+            exact = pricer.price_and_greeks_on_interval(interval, coarse_s[keep], tau)
+            for quantity, c, f, e in zip(("price", "delta", "gamma"), coarse, fine, exact):
+                coarse_error = np.abs(c[level, keep] - e).max()
+                fine_error = np.abs(f[level, fine_index] - e).max()
+                richardson = np.abs((4.0 * f[level, fine_index] - c[level, keep]) / 3.0 - e).max()
+                assert 3.8 < coarse_error / fine_error < 4.2, (interval, level, quantity)
+                assert richardson < 0.02 * fine_error, (interval, level, quantity)
+
+
+def test_price_slices_partition_the_evaluation_range():
+    s = np.linspace(0.3, 1.7, 1401)
+    masks = price_slice_masks(s, CONTRACT)
+    assert [name for name, _, _ in price_slices(CONTRACT)] == list(masks)
+    assert np.all(sum(m.astype(int) for m in masks.values()) == 1)
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -242,12 +290,22 @@ def test_experiment_script_smoke(tmp_path):
         assert set(summary["intervals"]) == {1, 2, 3}
         assert math.isfinite(summary["inception"]["abs_error"])
         assert (run_dir / "figures" / "errors_by_level.png").exists()
+        assert (run_dir / "figures" / "greek_errors_interval_1.png").exists()
+        for quantity in ("price", "delta", "gamma"):
+            start_slice = summary["intervals"][1]["evaluation"][quantity]["start_slice"]
+            assert set(start_slice["max_abs_error_by_slice"]) == {name for name, _, _ in price_slices(CONTRACT)}
         run_dirs.append(run_dir)
     completed = subprocess.run([sys.executable, str(SCRIPT), "--aggregate", *map(str, run_dirs),
                                 "--aggregate-out-dir", str(tmp_path / "aggregate")],
                                capture_output=True, text=True, timeout=300)
     assert completed.returncode == 0, completed.stderr[-3000:]
     assert (tmp_path / "aggregate" / "aggregate.md").exists()
+    assert (tmp_path / "aggregate" / "errors_by_slice_by_mode.png").exists()
+    with open(tmp_path / "aggregate" / "aggregate.yaml") as handle:
+        aggregate = yaml.safe_load(handle)
+    row = aggregate["by_mode"]["penalty"]["interval_1"]
+    assert set(row) == {"price", "delta", "gamma"}
+    assert "loss" not in str(aggregate["by_mode"])
 
 
 def test_experiment_script_refuses_short_runs_without_debug():

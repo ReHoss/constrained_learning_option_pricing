@@ -137,6 +137,60 @@ class AutocallReferencePricer:
                 * cash_or_nothing_digital_numpy(s, contract.recall_level, r, sigma, tau)
                 + math.exp(-r * tau) * integral)
 
+    def price_and_greeks_on_interval(self, interval: int, s: np.ndarray, tau: float
+                                     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        r"""(:math:`V`, :math:`\partial_sV`, :math:`\partial_{ss}V`) at :math:`(s, t_i - \tau)`, :math:`\tau > 0`.
+
+        With :math:`x = \ln s`, :math:`\partial_sV = V_x/s` and :math:`\partial_{ss}V = (V_{xx} - V_x)/s^2`.
+
+        - :math:`Q_N`: closed form, :math:`\partial_s(s - C) = 1 - N(d_1)`, :math:`\partial_{ss}(s - C) = -\varphi(d_1)/(s\sigma\sqrt\tau)`,
+          :math:`\partial_s D = e^{-r\tau}\varphi(d_2)/(s\sigma\sqrt\tau)`, :math:`\partial_{ss}D = -e^{-r\tau}\varphi(d_2)d_1/(s^2\sigma^2\tau)`.
+        - :math:`Q_i`, :math:`i < N`: in the integral written in the absolute log-price :math:`y`, only the Gaussian kernel
+          depends on :math:`x`; with :math:`y = m + \sigma\sqrt\tau z`, :math:`\partial_x` multiplies the integrand by
+          :math:`z/(\sigma\sqrt\tau)` and :math:`\partial_{xx}` by :math:`(z^2 - 1)/(\sigma^2\tau)`, so no derivative of the
+          continuation value is needed (same quadrature as the price).
+        """
+        contract = self.contract
+        s = np.asarray(s, dtype=np.float64)
+        if not 0.0 < tau <= contract.interval_length(interval) * (1.0 + 1e-6):
+            raise ValueError(f"tau must lie in (0, {contract.interval_length(interval)}]; got {tau}.")
+        r, sigma = contract.rate, contract.volatility
+        deviation = sigma * math.sqrt(tau)
+        discount = math.exp(-r * tau)
+
+        def digital_with_greeks(strike: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            d1 = (np.log(s / strike) + (r + 0.5 * sigma**2) * tau) / deviation
+            d2 = d1 - deviation
+            density = np.exp(-0.5 * d2**2) / math.sqrt(2.0 * math.pi)
+            return (discount * ndtr(d2), discount * density / (s * deviation),
+                    -discount * density * d1 / (s**2 * deviation**2))
+
+        if interval == contract.number_of_intervals:
+            strike = contract.protection_level
+            d1 = (np.log(s / strike) + (r + 0.5 * sigma**2) * tau) / deviation
+            value = s - black_scholes_call_numpy(s, strike, r, sigma, tau)
+            delta = 1.0 - ndtr(d1)
+            gamma = -np.exp(-0.5 * d1**2) / math.sqrt(2.0 * math.pi) / (s * deviation)
+            for strike_of_digital, weight in ((contract.recall_level, contract.coupons[-1]),
+                                              (contract.protection_level, 1.0 - contract.protection_level)):
+                d_value, d_delta, d_gamma = digital_with_greeks(strike_of_digital)
+                value, delta, gamma = value + weight * d_value, delta + weight * d_delta, gamma + weight * d_gamma
+            return value, delta, gamma
+        mean = np.log(s) + (r - 0.5 * sigma**2) * tau
+        upper = np.minimum((math.log(contract.recall_level) - mean) / deviation, TAIL_STANDARD_DEVIATIONS)
+        lower = -TAIL_STANDARD_DEVIATIONS
+        half_width = np.maximum(upper - lower, 0.0)[:, None] / 2.0
+        z = lower + half_width * (self.nodes[None, :] + 1.0)
+        weighted = (self.quadrature_weights[None, :] * half_width * np.exp(-0.5 * z**2) / math.sqrt(2.0 * math.pi)
+                    * self.continuation_value(interval, np.exp(mean[:, None] + deviation * z)))
+        integral = discount * np.sum(weighted, axis=1)
+        integral_x = discount * np.sum(weighted * z, axis=1) / deviation
+        integral_xx = discount * np.sum(weighted * (z**2 - 1.0), axis=1) / deviation**2
+        d_value, d_delta, d_gamma = digital_with_greeks(contract.recall_level)
+        coupon = 1.0 + contract.coupon(interval)
+        return (coupon * d_value + integral, coupon * d_delta + integral_x / s,
+                coupon * d_gamma + (integral_xx - integral_x) / s**2)
+
     def price(self, s: np.ndarray, t: float) -> np.ndarray:
         r""":math:`V(s, t)` for :math:`0 \le t < T`, on the interval with :math:`t_{i-1} \le t < t_i`."""
         for interval in range(1, self.contract.number_of_intervals + 1):
