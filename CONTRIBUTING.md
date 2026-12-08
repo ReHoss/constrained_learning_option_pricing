@@ -83,6 +83,23 @@ analytic corner treatments (subtraction, enrichment) are collected regardless of
 figures and tables of one aggregation into a LaTeX/PDF report under `rapports/` (no recomputation). Runs of one comparison must share
 `--num-threads` and a CPU family (float32 reductions are thread-count and kernel dependent).
 
+### Autocall observed at discrete dates (test case 3)
+
+`experiments/python_scripts/exp_autocall/autocall_discrete_dates.py` trains one network per
+observation interval, from the last interval to the first; the datum of interval `i < N` on
+`s < A` is a cubic-spline table of the trained network of interval `i + 1` at `t_i`. Modes:
+`--mode enrichment` and `--mode learned_profile` (exact terminal and lateral traces) and
+`--mode penalty` (baseline). The library code is in `learning_option_pricing/pricing/autocall.py`
+(trial solution, samplers) and `learning_option_pricing/pricing/autocall_reference.py` (reference
+prices, Monte-Carlo check); the method is in `documents/methodology/autocall_discrete_dates.md`.
+
+Each run writes `metadata.yaml`, `summary.yaml` and, per interval, `interval_<i>/` with
+`model_best.pt`, `history.yaml`, `evaluation.npz`, `interval_summary.yaml`, `checkpoint.pt` and
+the continuation table it was trained on. `--out-dir <run_dir> --resume` loads the finished
+intervals and resumes the current one from its checkpoint; `--replot <run_dir>` rebuilds the
+figures and `--aggregate <run_dir> ...` compares runs by mode, without training. CMAP joblists:
+`bash_scripts/cluster/cmap/joblist_autocall_*.txt`, launched with `run_script_joblist.sh`.
+
 ## Tests
 
 ```bash
