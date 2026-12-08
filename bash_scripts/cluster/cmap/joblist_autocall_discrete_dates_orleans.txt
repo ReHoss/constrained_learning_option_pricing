@@ -1,0 +1,10 @@
+# Test case 3 (autocall observed at discrete dates), first campaign, part 2 of 2 (part 1: _republique).
+# Same contract and defaults as part 1. orleans (20 physical cores, shared with other users): 3 jobs x 4 threads.
+# Launch: run_script_joblist.sh experiments/python_scripts/exp_autocall/autocall_discrete_dates.py <this file> 3 4
+--mode learned_profile --seed 3 --iters 50000
+--mode learned_profile --seed 4 --iters 50000
+--mode penalty --seed 0 --iters 50000
+--mode penalty --seed 1 --iters 50000
+--mode penalty --seed 2 --iters 50000
+--mode penalty --seed 3 --iters 50000
+--mode penalty --seed 4 --iters 50000
