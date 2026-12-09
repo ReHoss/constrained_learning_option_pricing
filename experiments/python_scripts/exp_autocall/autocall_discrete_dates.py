@@ -935,8 +935,9 @@ def plot_aggregate_by_slice(table: dict, intervals: list, slice_names: list, mod
 
 
 def plot_aggregate_by_level(summaries: list, intervals: list, modes: list, quantity: str, out_path: Path) -> None:
-    fig, axes = plt.subplots(1, len(intervals), figsize=(4.6 * len(intervals) + 2.5, 4.6), squeeze=False)
-    fig.subplots_adjust(bottom=0.32, wspace=0.3, right=0.82)
+    fig, axes = plt.subplots(1, len(intervals), figsize=(4.6 * len(intervals) + 2.5, 6.4), squeeze=False)
+    # Up to six formula lines below the axes: the bottom margin keeps them clear of the axis labels.
+    fig.subplots_adjust(bottom=0.45, wspace=0.3, right=0.82)
     for ax, interval in zip(axes[0], intervals):
         for mode in modes:
             curves = []
