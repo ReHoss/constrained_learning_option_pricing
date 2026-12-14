@@ -1,0 +1,14 @@
+# Test case 1 (one-dimensional down-and-out put pilot), analytic corner enrichment (Lambda = erf) cut off on the
+# space-time l1 ball with the hybrid regular part (--enrichment-cutoff space_time, SpaceTimeCutoffCornerEnrichedExtension):
+# g2 = chi(s,t) Delta erf(xi) + pi - pi(B,t) [1 - (1 - chi(s,t)) erf(xi)], chi(s,t) = 1 - zeta(((s-B) + (T-t) - delta0)/(delta1 - delta0)).
+# Seeds 0-4. Every other option identical to the chi(s) reference runs of
+# joblist_50k_corner_sampling_and_validation_selection_farfield_republique.txt (2026-10-13, commit c5e9449):
+# Black-Scholes terminal profile, far-field Dirichlet condition, 50000 iterations, corner sampling (fraction 0.5),
+# restored state chosen on the validation set, model snapshot every 1000 iterations, radii (0.1, 0.3) (defaults),
+# float32, 4 threads per run. Only the cutoff changes.
+# Launched on orleans (bit-identical to republique in float32 at equal thread count), 5 jobs x 4 threads.
+--corner-treatment enrichment --black-scholes-payoff --far-field-dirichlet --iters 50000 --seed 0 --corner-sampling --best-state-selection validation --save-model-snapshot-every 1000 --enrichment-cutoff space_time --out-dir data/pilot_down_and_out_put/20261214_spacetime_iters50000_eps0_seed0_enrichment_blackscholes_d00.1_d10.3_l1ballhybrid_farfield_cornersampling0.5
+--corner-treatment enrichment --black-scholes-payoff --far-field-dirichlet --iters 50000 --seed 1 --corner-sampling --best-state-selection validation --save-model-snapshot-every 1000 --enrichment-cutoff space_time --out-dir data/pilot_down_and_out_put/20261214_spacetime_iters50000_eps0_seed1_enrichment_blackscholes_d00.1_d10.3_l1ballhybrid_farfield_cornersampling0.5
+--corner-treatment enrichment --black-scholes-payoff --far-field-dirichlet --iters 50000 --seed 2 --corner-sampling --best-state-selection validation --save-model-snapshot-every 1000 --enrichment-cutoff space_time --out-dir data/pilot_down_and_out_put/20261214_spacetime_iters50000_eps0_seed2_enrichment_blackscholes_d00.1_d10.3_l1ballhybrid_farfield_cornersampling0.5
+--corner-treatment enrichment --black-scholes-payoff --far-field-dirichlet --iters 50000 --seed 3 --corner-sampling --best-state-selection validation --save-model-snapshot-every 1000 --enrichment-cutoff space_time --out-dir data/pilot_down_and_out_put/20261214_spacetime_iters50000_eps0_seed3_enrichment_blackscholes_d00.1_d10.3_l1ballhybrid_farfield_cornersampling0.5
+--corner-treatment enrichment --black-scholes-payoff --far-field-dirichlet --iters 50000 --seed 4 --corner-sampling --best-state-selection validation --save-model-snapshot-every 1000 --enrichment-cutoff space_time --out-dir data/pilot_down_and_out_put/20261214_spacetime_iters50000_eps0_seed4_enrichment_blackscholes_d00.1_d10.3_l1ballhybrid_farfield_cornersampling0.5
