@@ -2077,6 +2077,108 @@ class CornerEnrichedExtension(_AnalyticallyResolvedCornerExtension):
         return self.singular_part(s, t)
 
 
+#: Cutoff geometries of the analytic corner enrichment: ``"price"`` is the cutoff :math:`\chi(s)` of
+#: :class:`CornerEnrichedExtension`; ``"space_time"`` the cutoff on the :math:`\ell^1` ball of
+#: Definition 8 with the hybrid regular part, :class:`SpaceTimeCutoffCornerEnrichedExtension`.
+ENRICHMENT_CUTOFF_GEOMETRIES = ("price", "space_time")
+
+
+class SpaceTimeCutoffCornerEnrichedExtension(CornerEnrichedExtension):
+    r"""Corner enrichment with the analytic profile :math:`\Lambda = \operatorname{erf}`, cut off on the
+    space-time :math:`\ell^1` ball of Definition 8, with the hybrid regular part:
+
+    .. math::
+
+        g_2(s,t) = \chi(s,t)\,\Delta\,\operatorname{erf}\xi
+            + \pi(s,t) - \pi(B,t)\,\big[1 - (1-\chi(s,t))\operatorname{erf}\xi\big],
+
+    .. math::
+
+        \chi(s,t) = 1 - \zeta\!\left(\frac{(s-B) + (T-t) - \delta_0}{\delta_1 - \delta_0}\right),
+
+    with :math:`\zeta` the smooth step of :func:`_smoothstep01` (the transition of the cutoff
+    :math:`\chi(s)` of :class:`CornerEnrichedExtension`, here evaluated at the :math:`\ell^1` distance to the
+    corner :math:`(B,T)`; the same value as
+    :func:`learning_option_pricing.pricing.double_barrier.l1_space_time_corner_cutoff`), :math:`\Delta = K-B`,
+    :math:`\xi = \ln(s/B)/(\sigma\sqrt{2(T-t)})`. The singular part is :math:`E = \chi\Delta\operatorname{erf}\xi`
+    and the regular part :math:`h = \pi - a\,m`, with :math:`a(t) = \pi(B,t)` and
+    :math:`m = 1 - (1-\chi)\operatorname{erf}\xi`.
+
+    Traces, for every :math:`t\in[0,T]`: at :math:`s = B`, :math:`\operatorname{erf}0 = 0` gives :math:`E = 0`
+    and :math:`m = 1`, hence :math:`h = 0`; at :math:`t = T` and :math:`s > B`,
+    :math:`\operatorname{erf}\xi = 1` gives :math:`m = \chi(s,T)` and
+    :math:`g_2 = \chi\Delta + (K-s)^+ - \Delta\chi(s,T) = (K-s)^+`, since :math:`\pi(B,T) = K-B`.
+    The only factor of :math:`h` singular at the corner, :math:`\operatorname{erf}\xi`, is multiplied by
+    :math:`1-\chi`, which vanishes on the ball :math:`\{(s-B)+(T-t)\le\delta_0\}`, so that
+    :math:`h-\pi = -\pi(B,t)\,m` has bounded derivatives up to the corner; for
+    :math:`(s-B)+(T-t)\ge\delta_1`, :math:`\chi = 0` and :math:`g_2 = \pi - a\operatorname{erfc}\xi`.
+
+    The derivatives are in closed form, the terms in :math:`\partial_t\chi = \zeta'/(\delta_1-\delta_0)`
+    included (:math:`\partial_t` of the distance :math:`(s-B)+(T-t)` is :math:`-1`). The residual
+    :math:`\mathcal L^{BS}g_2` is assembled by the base classes from these derivatives.
+
+    Args:
+        K, B, r, sigma, T, terminal_profile, delta0, delta1: As in :class:`CornerEnrichedExtension`;
+            the radii are :math:`\ell^1` distances in the :math:`(s,t)` plane.
+    """
+
+    cutoff_geometry = "space_time"
+
+    def _cutoff_value_and_derivatives(self, s: torch.Tensor):
+        raise NotImplementedError(
+            "SpaceTimeCutoffCornerEnrichedExtension: the cutoff depends on (s, t); "
+            "use space_time_cutoff_value_and_derivatives(s, t)."
+        )
+
+    def space_time_cutoff_value_and_derivatives(self, s: torch.Tensor, t: torch.Tensor):
+        r"""``(chi, d_s chi, d_ss chi, d_t chi)`` of the cutoff on the :math:`\ell^1` ball, broadcast shape."""
+        s_b, t_b = torch.broadcast_tensors(s, torch.as_tensor(t, dtype=s.dtype, device=s.device))
+        width = self.delta1 - self.delta0
+        ratio = ((s_b - self.B) + (self.T - t_b) - self.delta0) / width
+        zeta, zeta_prime, zeta_double_prime = _smoothstep01_value_and_derivatives(ratio)
+        return 1.0 - zeta, -zeta_prime / width, -zeta_double_prime / width**2, zeta_prime / width
+
+    def _space_time_pieces(self, s: torch.Tensor, t: torch.Tensor):
+        """The profile ``erf(xi)`` and the cutoff, each with ``(value, d_s, d_ss, d_t)``, broadcast shape."""
+        s_b, t_b = torch.broadcast_tensors(s, torch.as_tensor(t, dtype=s.dtype, device=s.device))
+        profile = similarity_profile_composition_value_and_derivatives(
+            s_b, self.B, self.sigma, self.T - t_b, self.similarity_profile_value_and_derivatives,
+            caller_name=f"{type(self).__name__}._space_time_pieces",
+        )
+        return s_b, t_b, profile, self.space_time_cutoff_value_and_derivatives(s_b, t_b)
+
+    def _singular_value_and_derivatives(self, s: torch.Tensor, t: torch.Tensor):
+        r"""``(E, d_s E, d_ss E, d_t E)`` of :math:`E = \chi(s,t)\Delta\operatorname{erf}\xi`."""
+        _, _, (e, d_s_e, d_ss_e, d_t_e), (chi, d_s_chi, d_ss_chi, d_t_chi) = self._space_time_pieces(s, t)
+        return (
+            self.jump * chi * e,
+            self.jump * (d_s_chi * e + chi * d_s_e),
+            self.jump * (d_ss_chi * e + 2.0 * d_s_chi * d_s_e + chi * d_ss_e),
+            self.jump * (d_t_chi * e + chi * d_t_e),
+        )
+
+    def _regular_value_and_derivatives(self, s: torch.Tensor, t: torch.Tensor):
+        r"""``(h, d_s h, d_ss h, d_t h)`` of :math:`h = \pi - a(t)\,m`, :math:`m = 1 - (1-\chi)\operatorname{erf}\xi`."""
+        s_b, t_b, (e, d_s_e, d_ss_e, d_t_e), (chi, d_s_chi, d_ss_chi, d_t_chi) = self._space_time_pieces(s, t)
+        pi_value, d_s_pi, d_ss_pi, d_t_pi = self.terminal_profile.value_and_derivatives(s_b, t_b)
+        pi_at_barrier, d_t_pi_at_barrier = self._profile_at_barrier(s_b, t_b)
+        one_minus_chi = 1.0 - chi
+        m = 1.0 - one_minus_chi * e
+        d_s_m = d_s_chi * e - one_minus_chi * d_s_e
+        d_ss_m = d_ss_chi * e + 2.0 * d_s_chi * d_s_e - one_minus_chi * d_ss_e
+        d_t_m = d_t_chi * e - one_minus_chi * d_t_e
+        return (
+            pi_value - pi_at_barrier * m,
+            d_s_pi - pi_at_barrier * d_s_m,
+            d_ss_pi - pi_at_barrier * d_ss_m,
+            d_t_pi - d_t_pi_at_barrier * m - pi_at_barrier * d_t_m,
+        )
+
+    def regular_part(self, s: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        r"""The hybrid regular part :math:`h = \pi - \pi(B,t)\,[1 - (1-\chi(s,t))\operatorname{erf}\xi]` alone."""
+        return self._regular_value_and_derivatives(s, t)[0]
+
+
 # ---------------------------------------------------------------------------
 # Learned similarity profile (Section 5.3 of the note, Definition 9)
 # ---------------------------------------------------------------------------
@@ -2378,23 +2480,35 @@ def make_corner_enriched_extension(
     y_hi: float | None = None,
     n_quad: int = 8000,
     split_profile: str = "closed_form",
+    cutoff_geometry: str = "price",
 ) -> CornerEnrichedExtension:
     r"""Build the corner-enriched extension :math:`g_2 = \chi\Delta\Lambda(\xi) + \pi - \chi\,\pi(B,\cdot)`
-    of :class:`CornerEnrichedExtension` for a named terminal profile.
+    of :class:`CornerEnrichedExtension` for a named terminal profile, or, with
+    ``cutoff_geometry="space_time"``, the extension of :class:`SpaceTimeCutoffCornerEnrichedExtension`.
 
     Args:
         K, B, r, sigma, T: Contract, as in :func:`make_subtracted_digital_extension`.
         terminal_profile: One of :data:`SUBTRACTION_TERMINAL_PROFILES`.
-        delta0, delta1: Cutoff radii, ``0 < delta0 < delta1`` (price units).
+        delta0, delta1: Cutoff radii, ``0 < delta0 < delta1`` (price units, or :math:`\ell^1` distances in
+            the :math:`(s,t)` plane for the space-time cutoff).
         comparison_volatility, y_lo, y_hi, n_quad, split_profile: Split-profile
             options, as in :func:`make_subtracted_digital_extension`.
+        cutoff_geometry: One of :data:`ENRICHMENT_CUTOFF_GEOMETRIES`; ``"price"`` (default) is the
+            cutoff :math:`\chi(s)`.
 
     Returns:
         The extension object.
+
+    Raises:
+        ValueError: If ``cutoff_geometry`` is not one of :data:`ENRICHMENT_CUTOFF_GEOMETRIES`.
     """
+    if cutoff_geometry not in ENRICHMENT_CUTOFF_GEOMETRIES:
+        raise ValueError(f"cutoff_geometry must be one of {ENRICHMENT_CUTOFF_GEOMETRIES}; got {cutoff_geometry!r}.")
     profile = _build_terminal_profile(
         K, r, sigma, T, terminal_profile, comparison_volatility, y_lo, y_hi, n_quad, split_profile,
     )
+    if cutoff_geometry == "space_time":
+        return SpaceTimeCutoffCornerEnrichedExtension(K, B, r, sigma, T, profile, delta0, delta1)
     return CornerEnrichedExtension(K, B, r, sigma, T, profile, delta0, delta1)
 
 
