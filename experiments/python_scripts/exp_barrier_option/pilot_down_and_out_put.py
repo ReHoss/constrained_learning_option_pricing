@@ -135,6 +135,7 @@ from learning_option_pricing.pricing.barrier import (  # noqa: E402
     BlackScholesCornerExtension,
     make_corner_regularised_extension_with_smoothed_payoff,
     make_subtracted_digital_extension,
+    ENRICHMENT_CUTOFF_GEOMETRIES,
     make_corner_enriched_extension,
     make_learned_similarity_profile_corner_enriched_extension,
     make_learned_barrier_location_corner_enriched_extension,
@@ -652,6 +653,7 @@ def build_model(
     subtraction_terminal_profile: str = "raw",
     enrichment_delta0: float = DEFAULT_ENRICHMENT_DELTA0,
     enrichment_delta1: float = DEFAULT_ENRICHMENT_DELTA1,
+    enrichment_cutoff: str = "price",
     similarity_profile_hidden_width: int = DEFAULT_SIMILARITY_PROFILE_HIDDEN_WIDTH,
     similarity_profile_hidden_depth: int = DEFAULT_SIMILARITY_PROFILE_HIDDEN_DEPTH,
     similarity_profile_seed: int = 0,
@@ -679,7 +681,10 @@ def build_model(
     ``black_scholes_residual``, so ``compute_loss`` takes the two-term route.
     ``corner_treatment="enrichment"`` does the same with
     :func:`make_corner_enriched_extension` and the cutoff radii
-    ``enrichment_delta0``/``enrichment_delta1``.
+    ``enrichment_delta0``/``enrichment_delta1``; ``enrichment_cutoff="space_time"``
+    replaces the cutoff chi(s) by the cutoff on the space-time l1 ball with the
+    hybrid regular part (:class:`SpaceTimeCutoffCornerEnrichedExtension`;
+    ``"price"``, the default, is chi(s), unchanged).
     ``corner_treatment="learned_similarity_profile"`` (Section 5.3 of the note,
     Definition 9) builds the same enrichment with the trainable profile
     Lambda_theta' = Lambda_0 + omega g_theta' in place of erf
@@ -730,6 +735,9 @@ def build_model(
       quadrature convolution of ``GaussianSemigroupExtensionField``, which
       amplifies its own discretisation error rather than being merely slow).
     """
+    if enrichment_cutoff != "price" and corner_treatment != "enrichment":
+        raise ValueError(f"enrichment_cutoff={enrichment_cutoff!r} is implemented for corner_treatment='enrichment' "
+                         f"only; got {corner_treatment!r}.")
     if corner_treatment not in CORNER_TREATMENTS:
         raise ValueError(f"corner_treatment must be one of {CORNER_TREATMENTS}; got {corner_treatment!r}.")
     torch.manual_seed(model_seed)
@@ -787,6 +795,7 @@ def build_model(
             g2 = make_corner_enriched_extension(
                 K, B, r, sigma, T, subtraction_terminal_profile,
                 delta0=enrichment_delta0, delta1=enrichment_delta1, **profile_options,
+                cutoff_geometry=enrichment_cutoff,
             )
     elif smoothed_payoff:
         g2 = make_corner_regularised_extension_with_smoothed_payoff(K, B, epsilon, T, eps0, grading=grading)
@@ -847,6 +856,7 @@ def train_one_epsilon(
     subtraction_terminal_profile: str = "raw",
     enrichment_delta0: float = DEFAULT_ENRICHMENT_DELTA0,
     enrichment_delta1: float = DEFAULT_ENRICHMENT_DELTA1,
+    enrichment_cutoff: str = "price",
     similarity_profile_hidden_width: int = DEFAULT_SIMILARITY_PROFILE_HIDDEN_WIDTH,
     similarity_profile_hidden_depth: int = DEFAULT_SIMILARITY_PROFILE_HIDDEN_DEPTH,
     corner_sampling: CornerSimilaritySampling | CornerTriangleSampling | None = None,
@@ -929,6 +939,7 @@ def train_one_epsilon(
         corner_treatment=corner_treatment,
         subtraction_terminal_profile=subtraction_terminal_profile,
         enrichment_delta0=enrichment_delta0, enrichment_delta1=enrichment_delta1,
+        enrichment_cutoff=enrichment_cutoff,
         similarity_profile_hidden_width=similarity_profile_hidden_width,
         similarity_profile_hidden_depth=similarity_profile_hidden_depth,
         similarity_profile_seed=similarity_profile_seed,
@@ -1405,6 +1416,7 @@ def formula_text_subtraction(
     split_profile: str = DEFAULT_SPLIT_PROFILE, n_quad: int = DEFAULT_SPLIT_N_QUAD,
     corner_treatment: str = "subtraction",
     enrichment_delta0: float = DEFAULT_ENRICHMENT_DELTA0, enrichment_delta1: float = DEFAULT_ENRICHMENT_DELTA1,
+    enrichment_cutoff: str = "price",
 ) -> str:
     """Formula textbox for the analytic corner resolutions -- exact subtraction
     (Method 1, Definition 7) or corner enrichment (Method 2, Definition 8) --
@@ -1440,6 +1452,17 @@ def formula_text_subtraction(
             rf"$\chi(s)=1-\zeta\left((s-B-\delta_0)/(\delta_1-\delta_0)\right)$, $\delta_0={enrichment_delta0:g}$, "
             rf"$\delta_1={enrichment_delta1:g}$;  "
             r"$h(s,t)=\pi(s,t)-\chi(s)\,\pi(B,t)$,  " + profile_line,
+            reference_line,
+        ])
+    if corner_treatment == "enrichment" and enrichment_cutoff == "space_time":
+        return "\n".join([
+            operator_line
+            + r"$\Phi_\theta=E+h+g_1u_\theta$, $E=\chi(s,t)\,\Delta\,\mathrm{erf}(\xi)$, $\Delta=K-B$, "
+            r"$g_1(s,t)=(T-t)(s-B)$ (corner enrichment on the space-time $\ell^1$ ball, no corner layer)",
+            r"$\xi(s,t)=\frac{\ln(s/B)}{\sigma\sqrt{2(T-t)}}$;  "
+            rf"$\chi(s,t)=1-\zeta\left(((s-B)+(T-t)-\delta_0)/(\delta_1-\delta_0)\right)$, $\delta_0={enrichment_delta0:g}$, "
+            rf"$\delta_1={enrichment_delta1:g}$;  "
+            r"$h(s,t)=\pi(s,t)-\pi(B,t)\,[1-(1-\chi(s,t))\,\mathrm{erf}(\xi)]$,  " + profile_line,
             reference_line,
         ])
     if corner_treatment == "enrichment":
@@ -1769,6 +1792,7 @@ def formula_text_for_run(meta: dict) -> str:
             corner_treatment=hyper["corner_treatment"],
             enrichment_delta0=hyper.get("enrichment_delta0", DEFAULT_ENRICHMENT_DELTA0),
             enrichment_delta1=hyper.get("enrichment_delta1", DEFAULT_ENRICHMENT_DELTA1),
+            enrichment_cutoff=hyper.get("enrichment_cutoff") or "price",
         )
     if hyper.get("smoothed_payoff", False):
         return formula_text_smoothed_payoff(hyper.get("eps0", DEFAULT_EPS0), hyper.get("grading", DEFAULT_GRADING))
@@ -1818,6 +1842,8 @@ def load_trained_model(run_dir: Path, epsilon: float, meta: dict | None = None) 
         subtraction_terminal_profile=hyper.get("subtraction_terminal_profile", "raw"),
         enrichment_delta0=hyper.get("enrichment_delta0", DEFAULT_ENRICHMENT_DELTA0),
         enrichment_delta1=hyper.get("enrichment_delta1", DEFAULT_ENRICHMENT_DELTA1),
+        # Metadata without the key predates the space-time cutoff: those runs used chi(s).
+        enrichment_cutoff=hyper.get("enrichment_cutoff") or "price",
         # The architecture of g_theta' must match the saved state; its seed is
         # irrelevant (the weights are overwritten).
         similarity_profile_hidden_width=hyper.get("similarity_profile_hidden_width") or DEFAULT_SIMILARITY_PROFILE_HIDDEN_WIDTH,
@@ -1976,6 +2002,12 @@ def main() -> None:
     parser.add_argument("--enrichment-delta1", type=float, default=DEFAULT_ENRICHMENT_DELTA1,
                          help="Outer cutoff radius delta1 of the corner enrichment (chi = 0 on s - B >= delta1 > "
                               "delta0); only used with --corner-treatment enrichment or learned_similarity_profile.")
+    parser.add_argument("--enrichment-cutoff", type=str, default="price", choices=list(ENRICHMENT_CUTOFF_GEOMETRIES),
+                        help="Cutoff of the analytic corner enrichment (--corner-treatment enrichment only). 'price' "
+                             "(default): chi(s), h = pi - chi(s) pi(B,t). 'space_time': chi(s,t) = 1 - zeta(((s-B) + "
+                             "(T-t) - delta0)/(delta1 - delta0)) on the l1 ball of Definition 8, with the hybrid regular "
+                             "part h = pi - pi(B,t)[1 - (1 - chi(s,t)) erf(xi)] (SpaceTimeCutoffCornerEnrichedExtension). "
+                             "Directory tag _l1ballhybrid after the radii.")
     parser.add_argument("--similarity-profile-hidden-width", type=int, default=DEFAULT_SIMILARITY_PROFILE_HIDDEN_WIDTH,
                          help="Width of the hidden layers of g_theta' (Definition 9); only used with "
                               "--corner-treatment learned_similarity_profile.")
@@ -2315,6 +2347,10 @@ def main() -> None:
     subtraction = args.corner_treatment in ANALYTIC_CORNER_TREATMENTS  # subtraction OR enrichment
     subtraction_terminal_profile = None
     if subtraction:
+        if args.enrichment_cutoff != "price" and args.corner_treatment != "enrichment":
+            print(f"ERROR: --enrichment-cutoff {args.enrichment_cutoff} is implemented for --corner-treatment "
+                  f"enrichment only; got {args.corner_treatment}.", file=sys.stderr)
+            sys.exit(2)
         if args.corner_treatment in ENRICHMENT_CORNER_TREATMENTS and not (0.0 < args.enrichment_delta0 < args.enrichment_delta1):
             print(f"ERROR: need 0 < --enrichment-delta0 < --enrichment-delta1; got {args.enrichment_delta0}, "
                   f"{args.enrichment_delta1}.", file=sys.stderr)
@@ -2403,6 +2439,7 @@ def main() -> None:
             subtraction_terminal_profile, comparison_volatility, args.split_profile, args.split_n_quad,
             corner_treatment=args.corner_treatment,
             enrichment_delta0=args.enrichment_delta0, enrichment_delta1=args.enrichment_delta1,
+            enrichment_cutoff=args.enrichment_cutoff,
         )
     elif args.smoothed_payoff:
         formula_text = formula_text_smoothed_payoff(args.eps0, args.grading)
@@ -2427,6 +2464,8 @@ def main() -> None:
             payoff_tag = f"_learnedbarrier_{subtraction_terminal_profile.replace('_', '')}"
         if args.corner_treatment in ENRICHMENT_CORNER_TREATMENTS:
             payoff_tag += f"_d0{args.enrichment_delta0:g}_d1{args.enrichment_delta1:g}"
+        if args.enrichment_cutoff == "space_time":
+            payoff_tag += "_l1ballhybrid"
         if args.corner_treatment == "learned_barrier_location":
             payoff_tag += f"_Bp0{args.initial_learned_barrier:g}_lambdaB{args.barrier_trace_penalty_weight:g}"
         if args.corner_treatment == "learned_similarity_profile":
@@ -2637,6 +2676,20 @@ def main() -> None:
         logger.info(f"    -> boundary_sampler seed: {derive_seed(args.seed, 'boundary_sampler')}"
                     + (f";  validation_boundary_set seed: {derive_seed(args.seed, 'validation_boundary_set')}"
                        if args.best_state_selection == "validation" else ""))
+    elif args.corner_treatment == "enrichment" and args.enrichment_cutoff == "space_time":
+        logger.info(
+            f"  Ansatz: corner enrichment (Method 2, Section 5.2, Definition 8) cut off on the space-time l1 ball, "
+            f"hybrid regular part: Phi = E + h + g1 u_theta, E = chi(s,t) (K-B) erf(xi), "
+            f"chi(s,t) = 1 - zeta(((s-B) + (T-t) - delta0)/(delta1 - delta0)), xi = ln(s/B)/(sigma sqrt(2(T-t))), "
+            f"h = pi - pi(B,t) [1 - (1 - chi(s,t)) erf(xi)], Delta = K - B = {args.K - args.B:g}; cutoff radii "
+            f"delta0={args.enrichment_delta0:g}, delta1={args.enrichment_delta1:g}; terminal profile pi = "
+            f"{subtraction_terminal_profile} (make_corner_enriched_extension, cutoff_geometry='space_time', "
+            f"SpaceTimeCutoffCornerEnrichedExtension)."
+        )
+        logger.info(
+            "    Interior residual: two-term analytic route, F(g1 u_theta) by autograd + F(E) + F(h) in closed form, "
+            "the terms in d_t chi included."
+        )
     elif args.corner_treatment == "enrichment":
         logger.info(
             f"  Ansatz: corner enrichment (Method 2, Section 5.2, Definition 8): "
@@ -2796,6 +2849,7 @@ def main() -> None:
             "subtraction_terminal_profile": subtraction_terminal_profile,
             "enrichment_delta0": args.enrichment_delta0 if args.corner_treatment in ENRICHMENT_CORNER_TREATMENTS else None,
             "enrichment_delta1": args.enrichment_delta1 if args.corner_treatment in ENRICHMENT_CORNER_TREATMENTS else None,
+            "enrichment_cutoff": args.enrichment_cutoff if args.corner_treatment == "enrichment" else None,
             "similarity_profile_hidden_width": (args.similarity_profile_hidden_width
                                                 if args.corner_treatment == "learned_similarity_profile" else None),
             "similarity_profile_hidden_depth": (args.similarity_profile_hidden_depth
@@ -2870,6 +2924,7 @@ def main() -> None:
             corner_treatment=args.corner_treatment,
             subtraction_terminal_profile=subtraction_terminal_profile or "raw",
             enrichment_delta0=args.enrichment_delta0, enrichment_delta1=args.enrichment_delta1,
+            enrichment_cutoff=args.enrichment_cutoff,
             similarity_profile_hidden_width=args.similarity_profile_hidden_width,
             similarity_profile_hidden_depth=args.similarity_profile_hidden_depth,
             corner_sampling=corner_sampling,
